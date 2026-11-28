@@ -1,0 +1,14 @@
+[project]
+name = "tochuka-layer"
+version = "0.0.0"
+description = "冬中夏層: a layer that lets an external model decide what Haru-4B says"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # Pinned: the layer reaches into non-public internals of haru_mlx.
+    "haru-speech-mlx @ git+https://github.com/higurashi-ai/Haru@7fe6b7665f8bf035998f401f8cb779fbe53f2751#subdirectory=haru_mlx",
+    "numpy>=1.26",
+    "soundfile>=0.13",
+]
+
+[tool.uv]
+package = false
