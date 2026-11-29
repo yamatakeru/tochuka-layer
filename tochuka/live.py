@@ -149,7 +149,7 @@ class Conversation:
     def _reply(self, messages: list[dict], cancel: threading.Event) -> None:
         started = time.monotonic()
         self.log.write("llm_start")
-        self.view.llm("waiting")
+        self.view.llm("waiting", cancel)
         buffer, reply, first = "", "", True
 
         def inject(phrase: str) -> None:
@@ -161,7 +161,7 @@ class Conversation:
                 if first:
                     self.log.write("llm_first", seconds=round(time.monotonic() - started, 2))
                     if not cancel.is_set():
-                        self.view.llm("streaming")
+                        self.view.llm("streaming", cancel)
                     first = False
                 buffer += delta
                 reply += delta
@@ -176,8 +176,7 @@ class Conversation:
             self.log.write("llm_error", message=str(error))
             self.view.say(f"{DIM}[外部モデルのエラー：{error}]{RESET}")
         finally:
-            if cancel is self._cancel:  # not replaced by a newer reply
-                self.view.llm("")
+            self.view.llm("", cancel)
             self.log.write("llm_done", text=reply, cancelled=cancel.is_set(),
                            seconds=round(time.monotonic() - started, 2))
 

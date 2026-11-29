@@ -14,6 +14,9 @@ times a second by its own thread::
 
 Other threads only record into it (cheap, under a lock); nothing here touches MLX.
 When stdout is not a terminal, only the log lines are printed.
+
+Two locks: ``_lock`` guards the recorded state and is held only briefly, so the
+model thread never waits on the terminal; ``_out`` serializes writes to it.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ BARS = " ▁▂▃▄▅▆▇█"
 VOICED = 2  # bar level from which a voice counts as sounding, for 重なり (a provisional threshold)
 FRAMES = 75  # about 10 s of 133 ms frames
 LABEL = 8  # display columns for the row labels
+FOOTER_LINES = 8
 CYAN, MAGENTA, YELLOW, RED, DIM, RESET = "\033[36m", "\033[35m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
 
 
@@ -53,6 +57,11 @@ def _tail(text: str, columns: int) -> str:
     return _head(text[::-1], columns)[::-1]
 
 
+def _printable(text: str) -> str:
+    """Control characters (a newline from Haru, ...) would add footer lines."""
+    return "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in text)
+
+
 def _label(text: str) -> str:
     return text + " " * (LABEL - _width(text))
 
@@ -69,6 +78,7 @@ class View:
         self.enabled = sys.stdout.isatty()
         self._interval = 1.0 / fps
         self._lock = threading.Lock()
+        self._out = threading.Lock()
         # one entry per frame: (your level, Haru's level, text-stream mark)
         self._frames: deque[tuple[int, int, str]] = deque(maxlen=FRAMES)
         self._interrupted = False
@@ -76,7 +86,8 @@ class View:
         self._partial = ""
         self._llm = ""  # waiting / streaming / ""
         self._llm_since = 0.0
-        self._footer_lines = 0
+        self._llm_owner = None  # the reply whose state is shown
+        self._drawn = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -111,9 +122,17 @@ class View:
         self._log_haru()
         self.say(f"{DIM}あなた：{text}{RESET}")
 
-    def llm(self, state: str) -> None:
-        """The external model's state: waiting / streaming / "" (idle)."""
+    def llm(self, state: str, owner: object) -> None:
+        """The external model's state: waiting / streaming / "" (idle).
+
+        A reply (``owner``) takes the display with "waiting"; later updates
+        from an older, replaced reply are ignored.
+        """
         with self._lock:
+            if state == "waiting":
+                self._llm_owner = owner
+            elif owner is not self._llm_owner:
+                return
             if state != "streaming" or self._llm != "streaming":
                 self._llm_since = time.monotonic()
             self._llm = state
@@ -127,12 +146,7 @@ class View:
 
     def say(self, line: str) -> None:
         """A line for the scrolling log above the footer."""
-        with self._lock:
-            if self.enabled:
-                sys.stdout.write(self._erase() + line + "\n" + self._footer())
-            else:
-                sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+        self._draw(line)
 
     # ------------------------------------------------ drawing
 
@@ -146,28 +160,39 @@ class View:
         if self._thread.is_alive():
             self._thread.join()
         self._log_haru()
-        if self.enabled:
-            sys.stdout.write("\033[?25h\n")
-            sys.stdout.flush()
+        with self._out:
+            if self.enabled:
+                sys.stdout.write("\033[?25h\n")
+                sys.stdout.flush()
+            self.enabled = False  # later lines (a reply thread finishing) are printed plainly
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
-            with self._lock:
-                sys.stdout.write(self._erase() + self._footer())
-                sys.stdout.flush()
+            self._draw()
 
-    def _erase(self) -> str:
-        """Move back over the footer and clear it (call with the lock held)."""
-        if not self._footer_lines:
-            return ""
-        up = f"\033[{self._footer_lines - 1}A" if self._footer_lines > 1 else ""
-        return "\r" + up + "\033[J"
+    def _draw(self, line: str | None = None) -> None:
+        """Redraw the footer, after printing ``line`` above it."""
+        footer = self._footer()
+        with self._out:
+            text = line + "\n" if line is not None else ""
+            if self.enabled:
+                erase = f"\r\033[{FOOTER_LINES - 1}A\033[J" if self._drawn else ""
+                # no autowrap while drawing the footer: a line wider than counted is cut, not wrapped
+                text = erase + text + "\033[?7l" + footer + "\033[?7h"
+                self._drawn = True
+            sys.stdout.write(text)
+            sys.stdout.flush()
 
     def _footer(self) -> str:
-        """The footer, without a final newline so the cursor stays on its last line (lock held)."""
+        """The footer, without a final newline so the cursor stays on its last line."""
+        state = self._state()
+        with self._lock:
+            frames = list(self._frames)
+            haru_said = _printable("".join(text for text, _ in self._haru))
+            partial = _printable(self._partial)
         columns = shutil.get_terminal_size().columns - 1
         span = max(10, min(FRAMES, columns - LABEL))
-        frames = list(self._frames)[-span:]
+        frames = frames[-span:]
         frames = [(0, 0, " ")] * (span - len(frames)) + frames
         user = "".join(BARS[u] for u, _, _ in frames)
         haru = "".join(BARS[h] for _, h, _ in frames)
@@ -175,7 +200,6 @@ class View:
         marks = "".join(
             {"|": MAGENTA + "|", "=": CYAN + "=", "X": RED + "X"}.get(m, m) + RESET for _, _, m in frames
         )
-        haru_said = "".join(text for text, _ in self._haru)
         tail = _tail(haru_said, columns - _width("Haru："))
         lines = [
             DIM + "─" * (LABEL + span - 12) + f" 直近 {span * 0.133:.0f} 秒" + RESET,
@@ -184,14 +208,16 @@ class View:
             _label("重なり") + YELLOW + both + RESET,
             _label("文字") + marks,
             "Haru：" + tail,
-            _head("認識中：" + self._partial, columns),
-            _head("状態：" + self._state(), columns),
+            _head("認識中：" + partial, columns),
+            _head("状態：" + state, columns),
         ]
-        self._footer_lines = len(lines)
+        assert len(lines) == FOOTER_LINES
         return "\n".join(lines)
 
     def _state(self) -> str:
         pending, forcing, waited = self.injector.status()
+        with self._lock:
+            llm_state, since = self._llm, self._llm_since
         if forcing:
             layer = "差し込み中"
         elif pending:
@@ -200,7 +226,7 @@ class View:
             layer = "Haru に任せている"
         if pending:
             layer += f"（残り {pending} チャンク）"
-        llm = {"waiting": "最初の文字待ち", "streaming": "受信中"}.get(self._llm, "待機")
-        if self._llm:
-            llm += f" {time.monotonic() - self._llm_since:.1f} 秒"
+        llm = {"waiting": "最初の文字待ち", "streaming": "受信中"}.get(llm_state, "待機")
+        if llm_state:
+            llm += f" {time.monotonic() - since:.1f} 秒"
         return f"{layer}｜外部モデル：{llm}"
