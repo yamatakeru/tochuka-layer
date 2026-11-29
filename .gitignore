@@ -12,3 +12,5 @@ runs/
 # Audio material (see audio/README.md)
 audio/*
 !audio/README.md
+
+.env

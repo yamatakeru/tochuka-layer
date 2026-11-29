@@ -12,6 +12,7 @@
 - 環境構築：`uv sync`（Python 3.12）
 - 段階 0 の計測：`uv run python scripts/step_timing.py --minutes 10 --blocks 4`
 - 段階 1 の記録（オフライン）：`uv run python scripts/free_speech.py --user audio/user/<録音> --reference audio/reference/<参照音声>`（省略すると合成音声・参照音声なし）
+- 対話版：`uv run --env-file .env python -m tochuka.live`（`.env` に `OPENCODE_API_KEY`。`--echo` で外部モデルなし）
 - 初回はモデル（約 10GB）を Hugging Face から取得するため 20 分以上かかる。
 
 ## このリポジトリ固有の決まり

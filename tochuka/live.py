@@ -1,0 +1,251 @@
+"""Talk with Haru while the external model decides what it says.
+
+    uv run --env-file .env python -m tochuka.live
+
+Use wired earphones: Haru's voice must not reach the microphone. Ctrl-C ends
+the conversation and writes ``runs/live-<time>/`` (``events.jsonl``,
+``conversation.wav`` with you left and Haru right).
+
+Threads: PortAudio's callback only moves audio in and out of buffers; the main
+thread owns the model (MLX) and steps Haru as each 133 ms of microphone audio
+arrives; speech recognition and the external model run on their own threads
+and talk to the model thread only through the :class:`Injector`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from importlib import resources
+from pathlib import Path
+
+import haru_mlx.session as haru_session
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+from haru_mlx import DuplexConfig, DuplexSession, HaruModel
+from haru_mlx.prompt import card_templates, render_card
+
+from .asr import MacSpeech
+from .injector import Injector, split_phrases
+from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
+
+SAMPLE_RATE = 24_000
+BLOCK = 800  # microphone samples per callback: 4 per frame (stage 0)
+WARMUP_FRAMES = 16
+CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
+
+
+class Log:
+    def __init__(self, path: Path):
+        self.started = time.monotonic()
+        self._file = path.open("w", encoding="utf-8")
+        self._lock = threading.Lock()
+
+    def write(self, kind: str, **fields) -> None:
+        record = {"t": round(time.monotonic() - self.started, 3), "kind": kind, **fields}
+        with self._lock:
+            self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
+
+
+class Player:
+    """Haru's frames waiting for the speaker; read by PortAudio's callback."""
+
+    def __init__(self, cushion_frames: int = 1, frame_samples: int = 3200):
+        self._chunks: deque[np.ndarray] = deque([np.zeros(cushion_frames * frame_samples, dtype=np.float32)])
+        self._offset = 0
+        self._lock = threading.Lock()
+
+    def push(self, audio: np.ndarray) -> None:
+        with self._lock:
+            self._chunks.append(audio)
+
+    def read(self, n: int) -> np.ndarray:
+        out = np.zeros(n, dtype=np.float32)
+        filled = 0
+        with self._lock:
+            while filled < n and self._chunks:
+                chunk = self._chunks[0]
+                take = min(n - filled, len(chunk) - self._offset)
+                out[filled:filled + take] = chunk[self._offset:self._offset + take]
+                filled += take
+                self._offset += take
+                if self._offset == len(chunk):
+                    self._chunks.popleft()
+                    self._offset = 0
+        return out
+
+
+class Conversation:
+    """What was said, and the external model's turns; called from the ASR and model threads."""
+
+    def __init__(self, model, injector: Injector, log: Log, interrupt_chars: int):
+        self.model, self.injector, self.log = model, injector, log
+        self.interrupt_chars = interrupt_chars
+        self.history: list[dict] = []
+        self.haru_said = ""  # Haru's words since the user's last utterance
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+
+    # ------------------------------------------------ from the model thread
+
+    def haru_text(self, text: str, forced: bool) -> None:
+        with self._lock:
+            self.haru_said += text
+        print(f"{CYAN}{text}{RESET}" if forced else text, end="", flush=True)
+
+    # ------------------------------------------------ from speech recognition
+
+    def user_partial(self, text: str) -> None:
+        self.injector.user_talking = True
+        self.log.write("asr_partial", text=text)
+        if self.injector.busy and len(text) >= self.interrupt_chars:
+            self._cancel.set()
+            self.injector.clear()
+            with self._lock:
+                self.haru_said = self.haru_said.rstrip() + "…（遮られた）"
+            self.log.write("interrupt", text=text)
+            print(f"\n{DIM}[割り込み：差し込みを止めた]{RESET}", flush=True)
+
+    def user_utterance(self, text: str) -> None:
+        self.injector.user_talking = False
+        print(f"\n{DIM}あなた：{text}{RESET}", flush=True)
+        self.log.write("asr_utterance", text=text)
+        self._cancel.set()
+        with self._lock:
+            said = self.haru_said.strip()
+            if said:
+                self.history.append({"role": "assistant", "content": said})
+            self.history.append({"role": "user", "content": text})
+            self.haru_said = ""
+            messages = list(self.history[-40:])
+        self._cancel = cancel = threading.Event()
+        threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
+
+    def _reply(self, messages: list[dict], cancel: threading.Event) -> None:
+        started = time.monotonic()
+        self.log.write("llm_start")
+        buffer, reply, first = "", "", True
+        try:
+            for delta in self.model.stream(messages, cancel):
+                if first:
+                    self.log.write("llm_first", seconds=round(time.monotonic() - started, 2))
+                    first = False
+                buffer += delta
+                reply += delta
+                phrases, buffer = split_phrases(buffer)
+                for phrase in phrases:
+                    if cancel.is_set():
+                        return
+                    self.injector.push_text(phrase)
+                    self.log.write("inject", text=phrase)
+            if buffer.strip() and not cancel.is_set():
+                self.injector.push_text(buffer.strip())
+                self.log.write("inject", text=buffer.strip())
+        except Exception as error:  # a failed turn must not end the conversation
+            self.log.write("llm_error", message=str(error))
+            print(f"\n{DIM}[外部モデルのエラー：{error}]{RESET}", flush=True)
+        finally:
+            self.log.write("llm_done", text=reply, cancelled=cancel.is_set(),
+                           seconds=round(time.monotonic() - started, 2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Talk with Haru; the external model decides what it says.")
+    parser.add_argument("--llm-model", default="deepseek-v4.1-flash")
+    parser.add_argument("--llm-reasoning", default="low", help="reasoning_effort sent to the API ('' to omit)")
+    parser.add_argument("--llm-base-url", default=DEFAULT_BASE_URL, help="any OpenAI-compatible API (LM Studio, ...)")
+    parser.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
+    parser.add_argument("--persona", type=Path, help="text file describing Haru, for the external model")
+    parser.add_argument("--card", default="chat", help="Haru's character card in haru_mlx's ja.json")
+    parser.add_argument("--quantize", choices=("8", "none"), default="8")
+    parser.add_argument("--interrupt-chars", type=int, default=4,
+                        help="user text this long while Haru speaks injected words stops the injection")
+    parser.add_argument("--silence", type=float, default=0.7, help="seconds without new words that end your utterance")
+    parser.add_argument("--max-wait-frames", type=int, default=15,
+                        help="frames to let Haru choose when to speak before the injection starts anyway")
+    args = parser.parse_args()
+
+    out = Path("runs") / f"live-{datetime.now():%Y%m%d-%H%M%S}"
+    out.mkdir(parents=True, exist_ok=True)
+    log = Log(out / "events.jsonl")
+
+    print("loading Haru ...", flush=True)
+    model = HaruModel.from_pretrained("higurashi-ai/Haru-4B", quantize=None if args.quantize == "none" else 8)
+    frame_samples = model.config.frame_samples
+    cards = json.loads((resources.files("haru_mlx") / "assets" / "cards" / "ja.json").read_text(encoding="utf-8"))
+    card = render_card(cards[args.card], card_templates()["templates"]["ja"])
+    session = DuplexSession(model, system_prompt=card, config=DuplexConfig())
+
+    injector = Injector(model.tokenizer, session.pad_id, session.eop_id, max_wait_frames=args.max_wait_frames)
+    haru_session.sample_token = injector.sample_token
+    persona = args.persona.read_text(encoding="utf-8") if args.persona else ""
+    llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
+                                                  reasoning_effort=args.llm_reasoning or None)
+    conversation = Conversation(llm, injector, log, args.interrupt_chars)
+    kinds = {session.pad_id: "pad", session.eop_id: "eop"}
+
+    # The first frames compile kernels and are slow; run them before the audio starts.
+    frame = session.start()
+    silence = np.zeros(frame_samples, dtype=np.float32)
+    for _ in range(WARMUP_FRAMES):
+        frame = session.step(silence)
+
+    mic: queue.Queue[np.ndarray] = queue.Queue()
+    player = Player(frame_samples=frame_samples)
+    player.push(frame.audio)
+    recorded_user, recorded_haru = [], [frame.audio]
+
+    def callback(indata, outdata, frames, when, status) -> None:
+        mic.put_nowait(indata[:, 0].copy())
+        outdata[:, 0] = player.read(frames)
+
+    speech = MacSpeech(conversation.user_partial, conversation.user_utterance, silence_seconds=args.silence)
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())  # end at a frame boundary, not inside PortAudio
+    stream = sd.Stream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1, dtype="float32", callback=callback)
+    try:
+        with stream:
+            speech.start()
+            print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{'echo' if args.echo else args.llm_model}\n", flush=True)
+            while not stop.is_set():
+                try:
+                    block = mic.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                session.feed(block)
+                recorded_user.append(block)
+                while session.frames_ready > 0:
+                    frame = session.step()
+                    player.push(frame.audio)
+                    recorded_haru.append(frame.audio)
+                    forced = injector.last_forced
+                    log.write("frame", index=frame.index, token=frame.token,
+                              type=kinds.get(frame.token, "text"), forced=forced, text=frame.text,
+                              step_ms=round(frame.seconds * 1000, 1))
+                    if frame.text.strip():
+                        conversation.haru_text(frame.text, forced)
+    finally:
+        speech.stop()
+
+    log.close()
+    user = np.concatenate(recorded_user) if recorded_user else np.zeros(0, dtype=np.float32)
+    haru = np.concatenate(recorded_haru)
+    n = min(len(user), len(haru))
+    sf.write(out / "conversation.wav", np.stack([user[:n], haru[:n]], axis=1), SAMPLE_RATE, subtype="PCM_16")
+    print(f"\n-> {out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
