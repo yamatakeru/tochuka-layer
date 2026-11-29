@@ -1,0 +1,103 @@
+"""Inject the external model's words into Haru's text stream, chunk by chunk.
+
+Haru is untouched: ``haru_mlx.session.sample_token`` is replaced from outside by
+:meth:`Injector.sample_token`, which runs on the model thread once per frame.
+
+The shape follows Haru's own stream (stage 1): a chunk is a few text tokens
+right after an EOP, followed by PAD while the voice catches up. With chunks
+waiting, the injector lets Haru choose only between PAD and EOP, so Haru still
+decides *when* to speak; on the frame after its EOP the chunk's tokens are
+forced one per frame. If Haru is in the middle of a chunk of its own words, it
+is allowed to finish it first (the external model takes over at the next
+chunk).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+
+import mlx.core as mx
+import numpy as np
+from haru_mlx.sampling import sample_token as _haru_sample_token
+
+PUNCTUATION = "、。！？!?…"
+
+
+class Injector:
+    def __init__(self, tokenizer, pad_id: int, eop_id: int, max_chunk_tokens: int = 10, max_wait_frames: int = 15):
+        self.tokenizer = tokenizer
+        self.pad_id, self.eop_id = pad_id, eop_id
+        self.max_chunk_tokens = max_chunk_tokens
+        self.max_wait_frames = max_wait_frames  # force EOP after this long, unless the user is talking
+        self._lock = threading.Lock()
+        self._pending: deque[list[int]] = deque()
+        self._current: list[int] = []
+        self._haru_mid_chunk = False
+        self._waited = 0
+        self.user_talking = False
+        self.last_forced = False  # whether the token of the latest frame was forced
+
+    # ------------------------------------------------ called from other threads
+
+    def push_text(self, text: str) -> None:
+        """Queue a phrase of the external model; long phrases are split into chunks."""
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        ids = list(getattr(encoded, "ids", encoded))  # tokenizers.Encoding or a list of ids
+        chunks = [ids[i:i + self.max_chunk_tokens] for i in range(0, len(ids), self.max_chunk_tokens)]
+        with self._lock:
+            self._pending.extend(c for c in chunks if c)
+
+    def clear(self) -> None:
+        """Drop everything not yet spoken (the user interrupted)."""
+        with self._lock:
+            self._pending.clear()
+            self._current = []
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return bool(self._pending or self._current)
+
+    # ------------------------------------------------ model thread, once per frame
+
+    def sample_token(self, logits, temperature=0.7, top_k=25, top_p=1.0, key=None):
+        with self._lock:
+            if self._current:
+                token = self._current.pop(0)
+                self.last_forced = True
+                return mx.array([token], dtype=mx.int32)
+            self.last_forced = False
+            if self._pending and not self._haru_mid_chunk:
+                self._waited += 1
+                if self._waited > self.max_wait_frames and not self.user_talking:
+                    token = self.eop_id
+                else:
+                    masked = mx.full(logits.shape, -mx.inf, dtype=logits.dtype)
+                    ids = mx.array([self.pad_id, self.eop_id], dtype=mx.int32)
+                    masked[:, ids] = logits[:, ids]
+                    token = _as_int(_haru_sample_token(masked, temperature, top_k, top_p, key))
+                if token == self.eop_id:
+                    self._current = self._pending.popleft()
+                    self._waited = 0
+                return mx.array([token], dtype=mx.int32)
+        sampled = _haru_sample_token(logits, temperature, top_k, top_p, key)
+        token = _as_int(sampled)
+        self._haru_mid_chunk = token not in (self.pad_id, self.eop_id)
+        return sampled
+
+
+def _as_int(token) -> int:
+    return int(np.array(token).reshape(-1)[0])
+
+
+def split_phrases(buffer: str) -> tuple[list[str], str]:
+    """Cut streamed text after each punctuation mark; returns (phrases, rest)."""
+    phrases, start = [], 0
+    for i, ch in enumerate(buffer):
+        if ch in PUNCTUATION:
+            phrase = buffer[start:i + 1].strip()
+            if phrase:
+                phrases.append(phrase)
+            start = i + 1
+    return phrases, buffer[start:]

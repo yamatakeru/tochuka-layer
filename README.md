@@ -1,1 +1,24 @@
-# tochuka-layer
+# 冬虫夏層
+
+[Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) と外部の言語モデルを組み合わせた、macOS 向けの音声対話クライアント。Haru が相づちや話し始めのタイミングを担い、外部モデルの返答を句ごとに Haru のテキスト生成に差し込む。Haru 本体の変更や追加学習は不要。
+
+## 起動
+
+Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に Haru-4B のモデルをダウンロードする（約 10 GB）。マイクと音声認識へのアクセス許可が必要。
+
+リポジトリ直下の `.env` に OpenCode Go の API キーを設定する。
+
+```dotenv
+OPENCODE_API_KEY=...
+```
+
+```sh
+uv run --env-file .env python -m tochuka.live
+```
+
+音声認識は macOS 上で行う。OpenCode Go に送るのは音声ではなく、文字起こしを含む会話履歴。既定のモデルは `deepseek-v4.1-flash`（`reasoning_effort=low`）。外部 API を使わずに入出力を確認するには `uv run python -m tochuka.live --echo` を使う。
+
+Ctrl-C で終了すると、録音とイベントログを `runs/live-<時刻>/` に保存する。
+
+[設計と検証結果](docs/overview.md) · [用語集](GLOSSARY.md)  
+Haru-4B と MLX 実装の開発元：[higurashi](https://github.com/higurashi-ai/Haru)
