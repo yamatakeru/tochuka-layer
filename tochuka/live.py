@@ -2,6 +2,8 @@
 
     uv run --env-file .env python -m tochuka.live
 
+``--haru-only`` runs Haru alone, without the layer, as a baseline to compare with.
+
 Use wired earphones: Haru's voice must not reach the microphone. The terminal
 shows the conversation, with a live view of the last seconds below it
 (:mod:`tochuka.view`). Ctrl-C ends the conversation and writes
@@ -45,6 +47,7 @@ SAMPLE_RATE = 24_000
 BLOCK = 800  # microphone samples per callback: 4 per frame (stage 0)
 WARMUP_FRAMES = 16
 MIC_QUEUE_BLOCKS = 30  # about 1 s; if Haru falls further behind, the oldest audio is dropped
+PLAYER_MAX_FRAMES = 3  # Haru's audio waiting for the speaker beyond this is dropped, so the delay cannot build up
 REFERENCE_SECONDS = (3.0, 180.0)  # what Haru expects of a voice reference (haru_mlx.audio)
 
 
@@ -93,16 +96,36 @@ def load_reference(paths: list[Path]) -> tuple[np.ndarray, float]:
 
 
 class Player:
-    """Haru's frames waiting for the speaker; read by PortAudio's callback."""
+    """Haru's frames waiting for the speaker; read by PortAudio's callback.
 
-    def __init__(self, cushion_frames: int = 1, frame_samples: int = 3200):
-        self._chunks: deque[np.ndarray] = deque([np.zeros(cushion_frames * frame_samples, dtype=np.float32)])
+    At most ``max_frames`` wait: when Haru produced frames faster than they
+    play (catching up after a stall), the oldest are dropped instead of
+    delaying everything after them.
+    """
+
+    def __init__(self, cushion_frames: int = 2, frame_samples: int = 3200, max_frames: int = PLAYER_MAX_FRAMES):
+        self._cushion = cushion_frames * frame_samples
+        self._chunks: deque[np.ndarray] = deque([np.zeros(self._cushion, dtype=np.float32)])
         self._offset = 0
+        self._max_samples = max_frames * frame_samples
         self._lock = threading.Lock()
+        self.dropped_samples = 0
+
+    def reset(self) -> None:
+        """Back to the silent cushion alone (a stall may have played it out)."""
+        with self._lock:
+            self._chunks = deque([np.zeros(self._cushion, dtype=np.float32)])
+            self._offset = 0
 
     def push(self, audio: np.ndarray) -> None:
         with self._lock:
             self._chunks.append(audio)
+            waiting = sum(len(chunk) for chunk in self._chunks) - self._offset
+            while waiting > self._max_samples and len(self._chunks) > 1:
+                head = len(self._chunks.popleft()) - self._offset
+                self._offset = 0
+                waiting -= head
+                self.dropped_samples += head
 
     def read(self, n: int) -> np.ndarray:
         out = np.zeros(n, dtype=np.float32)
@@ -163,6 +186,8 @@ class Conversation:
             self.history.append({"role": "user", "content": text})
             self.haru_said = ""
             messages = list(self.history[-40:])
+        if self.model is None:  # Haru alone
+            return
         self._cancel = cancel = threading.Event()
         threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
 
@@ -216,7 +241,10 @@ def main() -> None:
     parser.add_argument("--llm-model", default="deepseek-v4.1-flash")
     parser.add_argument("--llm-reasoning", default="low", help="reasoning_effort sent to the API ('' to omit)")
     parser.add_argument("--llm-base-url", default=DEFAULT_BASE_URL, help="any OpenAI-compatible API (LM Studio, ...)")
-    parser.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
+    mode.add_argument("--haru-only", action="store_true",
+                      help="Haru alone, without the layer (a baseline): nothing is injected, no external model")
     parser.add_argument("--persona", type=Path, help="text file describing Haru, for the external model")
     parser.add_argument("--card", default="chat", help="Haru's character card in haru_mlx's ja.json")
     parser.add_argument("--reference", type=Path, nargs="+",
@@ -246,11 +274,16 @@ def main() -> None:
     session = DuplexSession(model, system_prompt=card, reference=reference, config=DuplexConfig())
 
     injector = Injector(model.tokenizer, session.pad_id, session.eop_id, max_wait_frames=args.max_wait_frames)
-    haru_session.sample_token = injector.sample_token
     persona = args.persona.read_text(encoding="utf-8") if args.persona else ""
-    llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
-                                                  reasoning_effort=args.llm_reasoning or None)
-    view = View(injector)
+    if args.haru_only:  # Haru samples its own tokens; the injector only reports an empty state to the view
+        llm, llm_name = None, "なし（Haru 単体）"
+    else:
+        haru_session.sample_token = injector.sample_token
+        llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
+                                                      reasoning_effort=args.llm_reasoning or None)
+        llm_name = "echo" if args.echo else args.llm_model
+    log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name)
+    view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
     kinds = {session.pad_id: "pad", session.eop_id: "eop"}
 
@@ -262,9 +295,9 @@ def main() -> None:
 
     mic: queue.Queue[np.ndarray] = queue.Queue(maxsize=MIC_QUEUE_BLOCKS)
     dropped = 0  # microphone blocks dropped because Haru fell behind
+    startup_dropped = 0  # microphone audio thrown away before the conversation started
     player = Player(frame_samples=frame_samples)
-    player.push(frame.audio)
-    recorded_user, recorded_haru = [], [frame.audio]
+    recorded_user, recorded_haru = [], [np.zeros(2 * frame_samples, dtype=np.float32)]  # the player's cushion
     user_rms = 0.0  # loudest microphone block since the last frame, for the view
 
     def callback(indata, outdata, frames, when, status) -> None:
@@ -285,8 +318,20 @@ def main() -> None:
     try:
         with stream:
             speech.start()
-            print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{'echo' if args.echo else args.llm_model}\n", flush=True)
+            print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{llm_name}\n", flush=True)
             view.start()
+            # Starting up can stall for seconds (speech recognition opening the microphone); the audio
+            # queued meanwhile is stale. Processed now, it would make Haru produce frames ahead of
+            # time and every later frame would play that much late.
+            while True:
+                try:
+                    mic.get_nowait()
+                    startup_dropped += 1
+                except queue.Empty:
+                    break
+            startup_dropped += dropped
+            dropped = 0
+            player.reset()
             while not stop.is_set():
                 try:
                     block = mic.get(timeout=0.5)
@@ -312,7 +357,8 @@ def main() -> None:
         speech.stop()
         conversation.close()
         view.stop()
-        log.write("end", dropped_mic_blocks=dropped)
+        log.write("end", dropped_mic_blocks=dropped, startup_mic_blocks=startup_dropped,
+                  dropped_haru_seconds=round(player.dropped_samples / SAMPLE_RATE, 2))
 
     log.close()
     user = np.concatenate(recorded_user) if recorded_user else np.zeros(0, dtype=np.float32)

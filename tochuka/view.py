@@ -123,8 +123,9 @@ def _level(rms: float) -> int:
 
 
 class View:
-    def __init__(self, injector, fps: float = 8.0):
+    def __init__(self, injector, external: bool = True, fps: float = 8.0):
         self.injector = injector
+        self.external = external  # False: Haru alone, no external model
         self.enabled = sys.stdout.isatty()
         self._interval = 1.0 / fps
         self._lock = threading.Lock()
@@ -296,6 +297,8 @@ class View:
         if pending:
             layer += f"（残り {pending} チャンク）"
         llm = {"waiting": "最初の文字待ち", "streaming": "受信中"}.get(llm_state, "待機")
-        if llm_state:
+        if not self.external:
+            llm = "なし（Haru 単体）"
+        elif llm_state:
             llm += f" {time.monotonic() - since:.1f} 秒"
         return f"{layer}｜外部モデル：{llm}"
