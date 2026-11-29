@@ -227,7 +227,7 @@ class Conversation:
                     inject(phrase)
             if buffer.strip() and not cancel.is_set():
                 inject(buffer.strip())
-        except Exception as error:  # a failed turn must not end the conversation
+        except Exception as error:  # noqa: BLE001 -- a failed turn must not end the conversation
             self.log.write("llm_error", message=str(error))
             self.view.say(f"{DIM}[外部モデルのエラー：{error}]{RESET}")
         finally:
@@ -259,11 +259,11 @@ def main() -> None:
 
     reference, reference_seconds = load_reference(args.reference) if args.reference else (None, 0.0)
 
-    out = Path("runs") / f"live-{datetime.now():%Y%m%d-%H%M%S}"
+    out = Path("runs") / f"live-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
     log = Log(out / "events.jsonl")
 
-    if args.reference:
+    if reference is not None:
         log.write("reference", files=[str(p) for p in args.reference], seconds=round(reference_seconds, 1),
                   used_seconds=round(len(reference) / SAMPLE_RATE, 1))
     print("loading Haru ...", flush=True)

@@ -49,10 +49,10 @@ class ChatModel:
         headers = {"Content-Type": "application/json", "User-Agent": "tochuka-layer/0.1", "x-opencode-session": self.session_id}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
-        request = urllib.request.Request(  # noqa: S310 (scheme checked in __init__)
+        request = urllib.request.Request(  # scheme checked in __init__
             f"{self.base_url}/chat/completions", data=json.dumps(body).encode("utf-8"), headers=headers,
         )
-        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+        with urllib.request.urlopen(request, timeout=60) as response:
             for raw in response:
                 if cancel.is_set():
                     return

@@ -7,6 +7,9 @@ utterance runs in a fresh recognition request (a request is limited to about a
 minute).
 """
 
+# PyObjC fills these modules at runtime, so their classes are invisible to pyright.
+# pyright: reportAttributeAccessIssue=false
+
 from __future__ import annotations
 
 import threading
