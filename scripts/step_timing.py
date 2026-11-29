@@ -72,8 +72,8 @@ def synthesize_user(seconds: float, workdir: Path, rng: np.random.Generator) -> 
 def watch_thermal(path: Path, stop: threading.Event, period: float = 30.0) -> None:
     with path.open("w", encoding="utf-8") as log:
         while not stop.is_set():
-            out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True).stdout
-            log.write(f"--- {datetime.now().isoformat(timespec='seconds')}\n{out}\n")
+            out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, check=False).stdout
+            log.write(f"--- {datetime.now().astimezone().isoformat(timespec='seconds')}\n{out}\n")
             log.flush()
             stop.wait(period)
 
@@ -100,7 +100,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="output directory (default: runs/stage0-<time>)")
     args = parser.parse_args()
 
-    out = args.out or Path("runs") / f"stage0-{datetime.now():%Y%m%d-%H%M%S}"
+    out = args.out or Path("runs") / f"stage0-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
 

@@ -109,7 +109,7 @@ def stats(values: list[float]) -> dict[str, float] | None:
     if not len(a):
         return None
     return {
-        "n": int(len(a)),
+        "n": len(a),
         "p10": round(float(np.percentile(a, 10)), 1),
         "p50": round(float(np.percentile(a, 50)), 1),
         "p90": round(float(np.percentile(a, 90)), 1),
@@ -129,7 +129,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="output directory (default: runs/stage1-<time>)")
     args = parser.parse_args()
 
-    out = args.out or Path("runs") / f"stage1-{datetime.now():%Y%m%d-%H%M%S}"
+    out = args.out or Path("runs") / f"stage1-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
 
     model = HaruModel.from_pretrained("higurashi-ai/Haru-4B", quantize=None if args.quantize == "none" else 8)

@@ -82,7 +82,7 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    out = args.out or Path("runs") / f"context-probe-{datetime.now():%Y%m%d-%H%M%S}"
+    out = args.out or Path("runs") / f"context-probe-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
 
     question_text, facts = NAME if args.probe == "name" else PASSPHRASE
