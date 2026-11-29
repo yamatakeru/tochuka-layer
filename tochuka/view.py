@@ -9,12 +9,12 @@ times a second by its own thread::
     重なり           ====
     文字        |--   |====  |===
     Haruの文字：あー、まずは週に三回、
-    外部モデル：まずは週に三回、五分だけ走ろう。
+    差し込み：まずは週に三回、五分だけ走ろう。
     認識中：じゃあ明日から
     状態：差し込み中（残り 2 チャンク）｜外部モデル：受信中 1.8 秒
 
 Haruの文字 is what came out in Haru's text stream since your last utterance;
-外部モデル is the external model's reply as received. In it, cyan marks the
+差し込み is the external model's reply as received. In it, cyan marks the
 words already injected (an estimate from the number of injected characters, not
 what has been heard), dim the words received but not yet injected (including
 those still waiting for a punctuation mark), and struck through the words an
@@ -50,7 +50,7 @@ STRUCK = "\033[2;9m"  # dim, struck through
 LEGEND = (
     f"{DIM}凡例　文字：{MAGENTA}|{RESET}{DIM} Haru の EOP　- Haru 自身の文字　{CYAN}={RESET}{DIM} 差し込んだ文字　"
     f"{RED}X{RESET}{DIM} 割り込み\n"
-    f"　　　外部モデル：{CYAN}差し込み済み（目安）{RESET}{DIM}　受信済み・未差し込み　{STRUCK}割り込みで捨てた{RESET}{DIM}\n"
+    f"　　　差し込み：{CYAN}差し込み済み（目安）{RESET}{DIM}　受信済み・未差し込み　{STRUCK}割り込みで捨てた{RESET}{DIM}\n"
     f"　　　重なり：同じコマのマイク入力と Haru の生成音声が両方鳴っている（再生の時刻ではない）{RESET}"
 )
 
@@ -267,7 +267,7 @@ class View:
         )
         # the reply: keep the boundary between injected and not yet injected in view
         cut = _index_after(reply, injected)
-        shown = len(_tail(reply[:cut], (columns - _width("外部モデル：")) // 3)) if _width(reply) > columns else cut
+        shown = len(_tail(reply[:cut], (columns - _width("差し込み：")) // 3)) if _width(reply) > columns else cut
         reply_parts = [(reply[cut - shown:cut], CYAN), (reply[cut:], STRUCK if dropped else DIM)]
         lines = [
             DIM + "─" * (LABEL + span - 12) + f" 直近 {span * 0.133:.0f} 秒" + RESET,
@@ -276,7 +276,7 @@ class View:
             _label("重なり") + YELLOW + both + RESET,
             _label("文字") + marks,
             "Haruの文字：" + _styled(haru_parts, columns - _width("Haruの文字："), end=True),
-            "外部モデル：" + _styled(reply_parts, columns - _width("外部モデル：")),
+            "差し込み：" + _styled(reply_parts, columns - _width("差し込み：")),
             _head("認識中：" + partial, columns),
             _head("状態：" + state, columns),
         ]
