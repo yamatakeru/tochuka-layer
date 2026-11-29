@@ -2,6 +2,7 @@
 name = "tochuka-layer"
 version = "0.0.0"
 description = "冬中夏層: a layer that lets an external model decide what Haru-4B says"
+license = "Apache-2.0"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     # Pinned: the layer reaches into non-public internals of haru_mlx.
