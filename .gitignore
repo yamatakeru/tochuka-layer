@@ -1,3 +1,10 @@
 .venv/
 __pycache__/
 runs/
+# Audio: voices and recordings are never committed
+*.wav
+*.flac
+*.mp3
+*.aiff
+*.m4a
+*.ogg
