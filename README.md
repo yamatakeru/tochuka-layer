@@ -1,30 +1,24 @@
 # 冬虫夏層
 
-全二重音声対話モデル [Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) の声と間合いはそのまま使い、何を言うかを外部モデルに委ねる層（研究用 PoC）。Haru 本体は書き換えず、外から差し込む。
+[Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) と外部の言語モデルを組み合わせた、macOS 向けの音声対話クライアント。Haru が相づちや話し始めのタイミングを担い、外部モデルの返答を句ごとに Haru のテキスト生成に差し込む。Haru 本体の変更や追加学習は不要。
 
-## 必要なもの
+## 起動
 
-- Apple Silicon の Mac（メモリ 16GB 以上）、[uv](https://docs.astral.sh/uv/)
-- 有線イヤホン（Haru の声がマイクに入らないように）
-- OpenAI 互換 API のキー（既定は OpenCode Go）
+Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に Haru-4B のモデルをダウンロードする（約 10 GB）。マイクと音声認識へのアクセス許可が必要。
 
-## 使い方
+リポジトリ直下の `.env` に OpenCode Go の API キーを設定する。
+
+```dotenv
+OPENCODE_API_KEY=...
+```
 
 ```sh
-uv sync
-echo 'OPENCODE_API_KEY=...' > .env
 uv run --env-file .env python -m tochuka.live
 ```
 
-話しかけると Haru が応じ、外部モデルが決めた言葉を Haru の声で話す。Ctrl-C で終了し、記録と録音が `runs/` に残る。初回はモデル（約 10GB）の取得に 20 分以上かかる。初回はマイクと音声認識の許可を求められる。
+音声認識は macOS 上で行う。OpenCode Go に送るのは音声ではなく、文字起こしを含む会話履歴。既定のモデルは `deepseek-v4.1-flash`（`reasoning_effort=low`）。外部 API を使わずに入出力を確認するには `uv run python -m tochuka.live --echo` を使う。
 
-主なオプション：`--llm-model`、`--llm-base-url`（LM Studio などに切り替え）、`--llm-reasoning`、`--echo`（外部モデルなしの配線確認）。
+Ctrl-C で終了すると、録音とイベントログを `runs/live-<時刻>/` に保存する。
 
-## 文書
-
-- [docs/overview.md](docs/overview.md)：ゴール・調査結果・方針・段取り
-- [GLOSSARY.md](GLOSSARY.md)：用語
-
-## クレジット
-
-Haru-4B とそのコード（`haru-speech-mlx`）は [higurashi](https://github.com/higurashi-ai/Haru) によるもの（Apache 2.0）。
+[設計と検証結果](docs/overview.md) · [用語集](GLOSSARY.md)  
+Haru-4B と MLX 実装の開発元：[higurashi](https://github.com/higurashi-ai/Haru)

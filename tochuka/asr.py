@@ -45,7 +45,7 @@ class MacSpeech:
         self._stop = threading.Event()
 
     def start(self) -> None:
-        status = Speech.SFSpeechRecognizer.authorizationStatus()
+        status = _authorize()
         if status != Speech.SFSpeechRecognizerAuthorizationStatusAuthorized:
             raise RuntimeError(f"speech recognition is not authorized (status {status})")
         self._new_request()
@@ -111,6 +111,23 @@ class MacSpeech:
             if text and time.monotonic() - changed > self.silence_seconds:
                 self._new_request()
                 self.on_utterance(text)
+
+
+def _authorize(timeout: float = 60.0) -> int:
+    """The speech recognition permission; asks the user the first time.
+
+    The answer is delivered through the run loop, so this spins the calling
+    thread's run loop until it arrives.
+    """
+    status = Speech.SFSpeechRecognizer.authorizationStatus()
+    if status != Speech.SFSpeechRecognizerAuthorizationStatusNotDetermined:
+        return status
+    answer: list[int] = []
+    Speech.SFSpeechRecognizer.requestAuthorization_(answer.append)
+    loop, deadline = Foundation.NSRunLoop.currentRunLoop(), time.monotonic() + timeout
+    while not answer and time.monotonic() < deadline:
+        loop.runUntilDate_(Foundation.NSDate.dateWithTimeIntervalSinceNow_(0.1))
+    return answer[0] if answer else Speech.SFSpeechRecognizer.authorizationStatus()
 
 
 def _bare(text: str) -> str:
