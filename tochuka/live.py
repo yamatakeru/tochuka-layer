@@ -103,12 +103,19 @@ class Player:
     delaying everything after them.
     """
 
-    def __init__(self, cushion_frames: int = 1, frame_samples: int = 3200, max_frames: int = PLAYER_MAX_FRAMES):
-        self._chunks: deque[np.ndarray] = deque([np.zeros(cushion_frames * frame_samples, dtype=np.float32)])
+    def __init__(self, cushion_frames: int = 2, frame_samples: int = 3200, max_frames: int = PLAYER_MAX_FRAMES):
+        self._cushion = cushion_frames * frame_samples
+        self._chunks: deque[np.ndarray] = deque([np.zeros(self._cushion, dtype=np.float32)])
         self._offset = 0
         self._max_samples = max_frames * frame_samples
         self._lock = threading.Lock()
         self.dropped_samples = 0
+
+    def reset(self) -> None:
+        """Back to the silent cushion alone (a stall may have played it out)."""
+        with self._lock:
+            self._chunks = deque([np.zeros(self._cushion, dtype=np.float32)])
+            self._offset = 0
 
     def push(self, audio: np.ndarray) -> None:
         with self._lock:
@@ -290,8 +297,7 @@ def main() -> None:
     dropped = 0  # microphone blocks dropped because Haru fell behind
     startup_dropped = 0  # microphone audio thrown away before the conversation started
     player = Player(frame_samples=frame_samples)
-    player.push(frame.audio)
-    recorded_user, recorded_haru = [], [frame.audio]
+    recorded_user, recorded_haru = [], [np.zeros(2 * frame_samples, dtype=np.float32)]  # the player's cushion
     user_rms = 0.0  # loudest microphone block since the last frame, for the view
 
     def callback(indata, outdata, frames, when, status) -> None:
@@ -325,6 +331,7 @@ def main() -> None:
                     break
             startup_dropped += dropped
             dropped = 0
+            player.reset()
             while not stop.is_set():
                 try:
                     block = mic.get(timeout=0.5)
