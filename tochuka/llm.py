@@ -25,7 +25,7 @@ SYSTEM_PROMPT = """\
 
 class ChatModel:
     def __init__(self, model: str, base_url: str = DEFAULT_BASE_URL, persona: str = "", max_tokens: int = 400,
-                 reasoning_effort: str | None = "low"):
+                 reasoning_effort: str | None = "none"):
         self.model = model
         if not base_url.startswith(("https://", "http://")):
             raise ValueError(f"base URL must be http(s): {base_url}")
