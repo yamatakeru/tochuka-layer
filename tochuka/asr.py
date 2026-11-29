@@ -101,7 +101,7 @@ class MacSpeech:
             self.on_partial(text)
 
         with self._lock:
-            if after_silence and not (self._text and time.monotonic() - self._changed > self.silence_seconds):
+            if after_silence and not self._quiet():
                 return None
             text = self._text
             old_request, old_task = self._request, self._task
@@ -113,10 +113,14 @@ class MacSpeech:
             old_task.cancel()
         return text
 
+    def _quiet(self) -> bool:
+        """Whether the utterance has ended; call with ``_lock`` held."""
+        return bool(self._text) and time.monotonic() - self._changed > self.silence_seconds
+
     def _watch(self) -> None:
         while not self._stop.wait(0.05):
             with self._lock:
-                quiet = self._text and time.monotonic() - self._changed > self.silence_seconds
+                quiet = self._quiet()
             if quiet:
                 text = self._new_request(after_silence=True)
                 if text and not self._stop.is_set():

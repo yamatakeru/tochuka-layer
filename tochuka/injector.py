@@ -28,6 +28,7 @@ class Injector:
     def __init__(self, tokenizer, pad_id: int, eop_id: int, max_chunk_tokens: int = 10, max_wait_frames: int = 15):
         self.tokenizer = tokenizer
         self.pad_id, self.eop_id = pad_id, eop_id
+        self._silent_ids = mx.array([pad_id, eop_id], dtype=mx.int32)
         self.max_chunk_tokens = max_chunk_tokens
         self.max_wait_frames = max_wait_frames  # force EOP after this long, unless the user is talking
         self._lock = threading.Lock()
@@ -64,9 +65,8 @@ class Injector:
     def sample_token(self, logits, temperature=0.7, top_k=25, top_p=1.0, key=None):
         with self._lock:
             if self._current:
-                token = self._current.pop(0)
                 self.last_forced = True
-                return mx.array([token], dtype=mx.int32)
+                return _token_array(self._current.pop(0))
             self.last_forced = False
             if self._pending and not self._haru_mid_chunk:
                 self._waited += 1
@@ -74,17 +74,21 @@ class Injector:
                     token = self.eop_id
                 else:
                     masked = mx.full(logits.shape, -mx.inf, dtype=logits.dtype)
-                    ids = mx.array([self.pad_id, self.eop_id], dtype=mx.int32)
-                    masked[:, ids] = logits[:, ids]
+                    masked[:, self._silent_ids] = logits[:, self._silent_ids]
                     token = _as_int(_haru_sample_token(masked, temperature, top_k, top_p, key))
                 if token == self.eop_id:
                     self._current = self._pending.popleft()
                     self._waited = 0
-                return mx.array([token], dtype=mx.int32)
+                return _token_array(token)
         sampled = _haru_sample_token(logits, temperature, top_k, top_p, key)
         token = _as_int(sampled)
         self._haru_mid_chunk = token not in (self.pad_id, self.eop_id)
         return sampled
+
+
+def _token_array(token: int):
+    """A token id in the shape ``sample_token`` returns (``[1]``)."""
+    return mx.array([token], dtype=mx.int32)
 
 
 def _as_int(token) -> int:
