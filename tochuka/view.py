@@ -8,13 +8,20 @@ times a second by its own thread::
     Haru      ▂▂     ▁▃▅▆▆▅▃▂▁▃▅▆
     重なり           ====
     文字        |--   |====  |===
-    Haru：あー、まずは週に三回、
-    返答：まずは週に三回、五分だけ走ろう。
+    Haruの文字：あー、まずは週に三回、
+    差し込み：まずは週に三回、五分だけ走ろう。
     認識中：じゃあ明日から
     状態：差し込み中（残り 2 チャンク）｜外部モデル：受信中 1.8 秒
 
-In 返答 (the external model's reply), the words already injected and spoken are
-cyan, the rest dim, and words dropped by an interruption struck through.
+Haruの文字 is what came out in Haru's text stream since your last utterance;
+差し込み is the external model's reply as received. In it, cyan marks the
+words already injected (an estimate from the number of injected characters, not
+what has been heard), dim the words received but not yet injected (including
+those still waiting for a punctuation mark), and struck through the words an
+interruption dropped. 重なり compares your microphone and Haru's generated
+audio in the same frame, not the moment it plays.
+
+A legend for these is printed once at the start.
 
 Other threads only record into it (cheap, under a lock); nothing here touches MLX.
 When stdout is not a terminal, only the log lines are printed.
@@ -40,6 +47,12 @@ LABEL = 8  # display columns for the row labels
 FOOTER_LINES = 9
 CYAN, MAGENTA, YELLOW, RED, DIM, RESET = "\033[36m", "\033[35m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
 STRUCK = "\033[2;9m"  # dim, struck through
+LEGEND = (
+    f"{DIM}凡例　文字：{MAGENTA}|{RESET}{DIM} Haru の EOP　- Haru 自身の文字　{CYAN}={RESET}{DIM} 差し込んだ文字　"
+    f"{RED}X{RESET}{DIM} 割り込み\n"
+    f"　　　差し込み：{CYAN}差し込み済み（目安）{RESET}{DIM}　受信済み・未差し込み　{STRUCK}割り込みで捨てた{RESET}{DIM}\n"
+    f"　　　重なり：同じコマのマイク入力と Haru の生成音声が両方鳴っている（再生の時刻ではない）{RESET}"
+)
 
 
 def _width(text: str) -> int:
@@ -125,8 +138,8 @@ class View:
         self._llm_since = 0.0
         self._llm_owner = None  # the reply whose state is shown
         self._reply = ""  # its words so far
-        self._spoken = 0  # non-space characters injected since it started
-        self._dropped = False  # an interruption dropped its words not yet spoken
+        self._injected = 0  # non-space characters injected since it started
+        self._dropped = False  # an interruption dropped its words not yet injected
         self._drawn = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -145,7 +158,7 @@ class View:
         with self._lock:
             self._haru.append((text, forced))
             if forced:
-                self._spoken += sum(not ch.isspace() for ch in text)
+                self._injected += sum(not ch.isspace() for ch in text)
 
     def partial(self, text: str) -> None:
         with self._lock:
@@ -174,7 +187,7 @@ class View:
         with self._lock:
             if state == "waiting":
                 self._llm_owner = owner
-                self._reply, self._spoken, self._dropped = "", 0, False
+                self._reply, self._injected, self._dropped = "", 0, False
             elif owner is not self._llm_owner:
                 return
             if state != "streaming" or self._llm != "streaming":
@@ -203,6 +216,7 @@ class View:
     def start(self) -> None:
         if self.enabled:
             sys.stdout.write("\033[?25l")  # hide the cursor
+            self.say(LEGEND)
             self._thread.start()
 
     def stop(self) -> None:
@@ -239,7 +253,7 @@ class View:
         with self._lock:
             frames = list(self._frames)
             haru_parts = [(text, CYAN if forced else "") for text, forced in self._haru]
-            reply, spoken, dropped = _printable(self._reply), self._spoken, self._dropped
+            reply, injected, dropped = _printable(self._reply), self._injected, self._dropped
             partial = _printable(self._partial)
         columns = shutil.get_terminal_size().columns - 1
         span = max(10, min(FRAMES, columns - LABEL))
@@ -251,9 +265,9 @@ class View:
         marks = "".join(
             {"|": MAGENTA + "|", "=": CYAN + "=", "X": RED + "X"}.get(m, m) + RESET for _, _, m in frames
         )
-        # the reply: keep the boundary between spoken and not yet spoken in view
-        cut = _index_after(reply, spoken)
-        shown = len(_tail(reply[:cut], (columns - _width("返答：")) // 3)) if _width(reply) > columns else cut
+        # the reply: keep the boundary between injected and not yet injected in view
+        cut = _index_after(reply, injected)
+        shown = len(_tail(reply[:cut], (columns - _width("差し込み：")) // 3)) if _width(reply) > columns else cut
         reply_parts = [(reply[cut - shown:cut], CYAN), (reply[cut:], STRUCK if dropped else DIM)]
         lines = [
             DIM + "─" * (LABEL + span - 12) + f" 直近 {span * 0.133:.0f} 秒" + RESET,
@@ -261,8 +275,8 @@ class View:
             _label("Haru") + haru,
             _label("重なり") + YELLOW + both + RESET,
             _label("文字") + marks,
-            "Haru：" + _styled(haru_parts, columns - _width("Haru："), end=True),
-            "返答：" + _styled(reply_parts, columns - _width("返答：")),
+            "Haruの文字：" + _styled(haru_parts, columns - _width("Haruの文字："), end=True),
+            "差し込み：" + _styled(reply_parts, columns - _width("差し込み：")),
             _head("認識中：" + partial, columns),
             _head("状態：" + state, columns),
         ]
