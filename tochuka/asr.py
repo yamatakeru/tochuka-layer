@@ -72,8 +72,13 @@ class MacSpeech:
         if request is not None:
             request.appendAudioPCMBuffer_(buffer)
 
-    def _new_request(self) -> None:
-        """Start a fresh recognition request; the old one (if any) is ended."""
+    def _new_request(self, after_silence: bool = False) -> str | None:
+        """Start a fresh recognition request and return the old one's text.
+
+        With ``after_silence``, only if the text is still unchanged for
+        ``silence_seconds`` (checked under the same lock as the switch, so a
+        result arriving meanwhile is not lost); otherwise returns None.
+        """
         request = Speech.SFSpeechAudioBufferRecognitionRequest.alloc().init()
         request.setShouldReportPartialResults_(True)
         request.setRequiresOnDeviceRecognition_(True)
@@ -96,6 +101,9 @@ class MacSpeech:
             self.on_partial(text)
 
         with self._lock:
+            if after_silence and not (self._text and time.monotonic() - self._changed > self.silence_seconds):
+                return None
+            text = self._text
             old_request, old_task = self._request, self._task
             self._request, self._text, self._done, self._latest = request, "", "", ""
             self._task = self.recognizer.recognitionTaskWithRequest_resultHandler_(request, handle)
@@ -103,14 +111,16 @@ class MacSpeech:
             old_request.endAudio()
         if old_task is not None:
             old_task.cancel()
+        return text
 
     def _watch(self) -> None:
         while not self._stop.wait(0.05):
             with self._lock:
-                text, changed = self._text, self._changed
-            if text and time.monotonic() - changed > self.silence_seconds:
-                self._new_request()
-                self.on_utterance(text)
+                quiet = self._text and time.monotonic() - self._changed > self.silence_seconds
+            if quiet:
+                text = self._new_request(after_silence=True)
+                if text and not self._stop.is_set():
+                    self.on_utterance(text)
 
 
 def _authorize(timeout: float = 60.0) -> int:

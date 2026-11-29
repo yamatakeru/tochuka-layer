@@ -40,6 +40,7 @@ from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
 SAMPLE_RATE = 24_000
 BLOCK = 800  # microphone samples per callback: 4 per frame (stage 0)
 WARMUP_FRAMES = 16
+MIC_QUEUE_BLOCKS = 30  # about 1 s; if Haru falls further behind, the oldest audio is dropped
 CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
 
 
@@ -52,7 +53,8 @@ class Log:
     def write(self, kind: str, **fields) -> None:
         record = {"t": round(time.monotonic() - self.started, 3), "kind": kind, **fields}
         with self._lock:
-            self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if not self._file.closed:  # a reply thread may still finish after the end
+                self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def close(self) -> None:
         with self._lock:
@@ -133,6 +135,11 @@ class Conversation:
         self._cancel = cancel = threading.Event()
         threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
 
+    def close(self) -> None:
+        """Stop the external model's running reply (the conversation ends)."""
+        self._cancel.set()
+        self.injector.clear()
+
     def _reply(self, messages: list[dict], cancel: threading.Event) -> None:
         started = time.monotonic()
         self.log.write("llm_start")
@@ -202,12 +209,19 @@ def main() -> None:
     for _ in range(WARMUP_FRAMES):
         frame = session.step(silence)
 
-    mic: queue.Queue[np.ndarray] = queue.Queue()
+    mic: queue.Queue[np.ndarray] = queue.Queue(maxsize=MIC_QUEUE_BLOCKS)
+    dropped = [0]
     player = Player(frame_samples=frame_samples)
     player.push(frame.audio)
     recorded_user, recorded_haru = [], [frame.audio]
 
     def callback(indata, outdata, frames, when, status) -> None:
+        if mic.full():
+            try:
+                mic.get_nowait()
+                dropped[0] += 1
+            except queue.Empty:
+                pass
         mic.put_nowait(indata[:, 0].copy())
         outdata[:, 0] = player.read(frames)
 
@@ -238,6 +252,8 @@ def main() -> None:
                         conversation.haru_text(frame.text, forced)
     finally:
         speech.stop()
+        conversation.close()
+        log.write("end", dropped_mic_blocks=dropped[0])
 
     log.close()
     user = np.concatenate(recorded_user) if recorded_user else np.zeros(0, dtype=np.float32)
