@@ -1,10 +1,10 @@
 # 冬虫夏層
 
-[Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) と外部の言語モデルを組み合わせた、macOS 向けの音声対話クライアント。Haru が相づちや話し始めのタイミングを担い、外部モデルの返答を句ごとに Haru のテキスト生成に差し込む。Haru 本体の変更や追加学習は不要。
+[Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) に層として寄生し、外部の言語モデルの思考を差し込む macOS 向けの音声対話クライアント。相づちや話し始めの反射は Haru に任せつつ、外部モデルが生成した返答を句ごとに Haru の発話ストリームへ流し込む。Haru 本体の変更や追加学習は不要。
 
 ## 起動
 
-Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に Haru-4B のモデルをダウンロードする（約 10 GB）。マイクと音声認識へのアクセス許可が必要。
+Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に宿主となる Haru-4B のモデルをダウンロードする（約 10 GB）。マイクと音声認識へのアクセス許可が必要。
 
 リポジトリ直下の `.env` に OpenCode Go の API キーを設定する。
 
