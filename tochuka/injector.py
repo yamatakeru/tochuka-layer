@@ -60,6 +60,11 @@ class Injector:
         with self._lock:
             return bool(self._pending or self._current)
 
+    def status(self) -> tuple[int, bool, int]:
+        """(chunks waiting, whether a chunk is being forced, frames Haru has been waited for)."""
+        with self._lock:
+            return len(self._pending), bool(self._current), self._waited
+
     # ------------------------------------------------ model thread, once per frame
 
     def sample_token(self, logits, temperature=0.7, top_k=25, top_p=1.0, key=None):

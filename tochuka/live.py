@@ -2,9 +2,11 @@
 
     uv run --env-file .env python -m tochuka.live
 
-Use wired earphones: Haru's voice must not reach the microphone. Ctrl-C ends
-the conversation and writes ``runs/live-<time>/`` (``events.jsonl``,
-``conversation.wav`` with you left and Haru right).
+Use wired earphones: Haru's voice must not reach the microphone. The terminal
+shows the conversation, with a live view of the last seconds below it
+(:mod:`tochuka.view`). Ctrl-C ends the conversation and writes
+``runs/live-<time>/`` (``events.jsonl``, ``conversation.wav`` with you left and
+Haru right).
 
 Threads: PortAudio's callback only moves audio in and out of buffers; the main
 thread owns the model (MLX) and steps Haru as each 133 ms of microphone audio
@@ -36,12 +38,12 @@ from haru_mlx.prompt import card_templates, render_card
 from .asr import MacSpeech
 from .injector import Injector, split_phrases
 from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
+from .view import DIM, RESET, View
 
 SAMPLE_RATE = 24_000
 BLOCK = 800  # microphone samples per callback: 4 per frame (stage 0)
 WARMUP_FRAMES = 16
 MIC_QUEUE_BLOCKS = 30  # about 1 s; if Haru falls further behind, the oldest audio is dropped
-CYAN, DIM, RESET = "\033[36m", "\033[2m", "\033[0m"
 
 
 class Log:
@@ -92,8 +94,8 @@ class Player:
 class Conversation:
     """What was said, and the external model's turns; called from the ASR and model threads."""
 
-    def __init__(self, model, injector: Injector, log: Log, interrupt_chars: int):
-        self.model, self.injector, self.log = model, injector, log
+    def __init__(self, model, injector: Injector, log: Log, view: View, interrupt_chars: int):
+        self.model, self.injector, self.log, self.view = model, injector, log, view
         self.interrupt_chars = interrupt_chars
         self.history: list[dict] = []
         self.haru_said = ""  # Haru's words since the user's last utterance
@@ -105,23 +107,24 @@ class Conversation:
     def haru_text(self, text: str, forced: bool) -> None:
         with self._lock:
             self.haru_said += text
-        print(f"{CYAN}{text}{RESET}" if forced else text, end="", flush=True)
+        self.view.haru_text(text, forced)
 
     # ------------------------------------------------ from speech recognition
 
     def user_partial(self, text: str) -> None:
         self.injector.user_talking = True
         self.log.write("asr_partial", text=text)
+        self.view.partial(text)
         if self.injector.busy and len(text) >= self.interrupt_chars:
             self._stop_reply()
             with self._lock:
                 self.haru_said = self.haru_said.rstrip() + "…（遮られた）"
             self.log.write("interrupt", text=text)
-            print(f"\n{DIM}[割り込み：差し込みを止めた]{RESET}", flush=True)
+            self.view.interrupted()
 
     def user_utterance(self, text: str) -> None:
         self.injector.user_talking = False
-        print(f"\n{DIM}あなた：{text}{RESET}", flush=True)
+        self.view.utterance(text)
         self.log.write("asr_utterance", text=text)
         self._cancel.set()
         with self._lock:
@@ -146,6 +149,7 @@ class Conversation:
     def _reply(self, messages: list[dict], cancel: threading.Event) -> None:
         started = time.monotonic()
         self.log.write("llm_start")
+        self.view.llm("waiting", cancel)
         buffer, reply, first = "", "", True
 
         def inject(phrase: str) -> None:
@@ -156,9 +160,12 @@ class Conversation:
             for delta in self.model.stream(messages, cancel):
                 if first:
                     self.log.write("llm_first", seconds=round(time.monotonic() - started, 2))
+                    if not cancel.is_set():
+                        self.view.llm("streaming", cancel)
                     first = False
                 buffer += delta
                 reply += delta
+                self.view.reply(delta, cancel)
                 phrases, buffer = split_phrases(buffer)
                 for phrase in phrases:
                     if cancel.is_set():
@@ -168,8 +175,9 @@ class Conversation:
                 inject(buffer.strip())
         except Exception as error:  # a failed turn must not end the conversation
             self.log.write("llm_error", message=str(error))
-            print(f"\n{DIM}[外部モデルのエラー：{error}]{RESET}", flush=True)
+            self.view.say(f"{DIM}[外部モデルのエラー：{error}]{RESET}")
         finally:
+            self.view.llm("", cancel)
             self.log.write("llm_done", text=reply, cancelled=cancel.is_set(),
                            seconds=round(time.monotonic() - started, 2))
 
@@ -206,7 +214,8 @@ def main() -> None:
     persona = args.persona.read_text(encoding="utf-8") if args.persona else ""
     llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
                                                   reasoning_effort=args.llm_reasoning or None)
-    conversation = Conversation(llm, injector, log, args.interrupt_chars)
+    view = View(injector)
+    conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
     kinds = {session.pad_id: "pad", session.eop_id: "eop"}
 
     # The first frames compile kernels and are slow; run them before the audio starts.
@@ -220,6 +229,7 @@ def main() -> None:
     player = Player(frame_samples=frame_samples)
     player.push(frame.audio)
     recorded_user, recorded_haru = [], [frame.audio]
+    user_rms = 0.0  # loudest microphone block since the last frame, for the view
 
     def callback(indata, outdata, frames, when, status) -> None:
         nonlocal dropped
@@ -240,6 +250,7 @@ def main() -> None:
         with stream:
             speech.start()
             print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{'echo' if args.echo else args.llm_model}\n", flush=True)
+            view.start()
             while not stop.is_set():
                 try:
                     block = mic.get(timeout=0.5)
@@ -247,6 +258,7 @@ def main() -> None:
                     continue
                 session.feed(block)
                 recorded_user.append(block)
+                user_rms = max(user_rms, float(np.sqrt(np.mean(block ** 2))))
                 while session.frames_ready > 0:
                     frame = session.step()
                     player.push(frame.audio)
@@ -257,9 +269,13 @@ def main() -> None:
                               step_ms=round(frame.seconds * 1000, 1))
                     if frame.text.strip():
                         conversation.haru_text(frame.text, forced)
+                    view.frame(user_rms, float(np.sqrt(np.mean(frame.audio ** 2))),
+                               kinds.get(frame.token, "text"), forced)
+                    user_rms = 0.0
     finally:
         speech.stop()
         conversation.close()
+        view.stop()
         log.write("end", dropped_mic_blocks=dropped)
 
     log.close()
