@@ -2,11 +2,12 @@
 
     uv run python scripts/step_timing.py --minutes 10 --quantize 8
 
-Each 133 ms frame is driven the way the macOS app's model server drives it
-(``haru_mlx.native.NativeServer.measure_step``): the user's audio is fed in 20
-blocks on an absolute real-time schedule, the CPU is kept awake for the last
-``--warm-ms`` before the frame is due, and the step runs as soon as the
-frame's last block has arrived. If a step overruns, the next blocks are fed at
+Each 133 ms frame is driven after ``haru_mlx.native.NativeServer.measure_step``
+(the server's start-up probe, not its live audio path), with one difference:
+the user's audio is fed in ``--blocks`` blocks on an absolute real-time
+schedule, and the CPU is kept awake for the last ``--warm-ms`` before *each
+block* is due (upstream only before the frame's end). The step runs as soon as
+the frame's last block has arrived. If a step overruns, the next blocks are fed at
 once to catch up, so the GPU's duty cycle (and so its heat) matches a live
 conversation.
 
@@ -94,7 +95,7 @@ def main() -> None:
     parser.add_argument("--user", type=Path, help="user audio (default: a synthetic `say` conversation)")
     parser.add_argument("--reference", type=Path, help="voice clip of the model (default: none)")
     parser.add_argument("--warm-ms", type=float, default=30.0, help="busy-wait this long before a frame is due")
-    parser.add_argument("--blocks", type=int, default=20, help="feed() calls per frame (20 as in NativeServer.measure_step)")
+    parser.add_argument("--blocks", type=int, default=20, help="feed() calls per frame (measure_step uses 20)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, help="output directory (default: runs/stage0-<time>)")
     args = parser.parse_args()
