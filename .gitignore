@@ -8,3 +8,7 @@ runs/
 *.aiff
 *.m4a
 *.ogg
+
+# Audio material (see audio/README.md)
+audio/*
+!audio/README.md
