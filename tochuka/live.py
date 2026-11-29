@@ -165,6 +165,7 @@ class Conversation:
                     first = False
                 buffer += delta
                 reply += delta
+                self.view.reply(delta, cancel)
                 phrases, buffer = split_phrases(buffer)
                 for phrase in phrases:
                     if cancel.is_set():

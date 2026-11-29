@@ -8,9 +8,13 @@ times a second by its own thread::
     Haru      ▂▂     ▁▃▅▆▆▅▃▂▁▃▅▆
     重なり           ====
     文字        |--   |====  |===
-    Haru：まずは週に三回、
+    Haru：あー、まずは週に三回、
+    返答：まずは週に三回、五分だけ走ろう。
     認識中：じゃあ明日から
-    状態：差し込み中（残り 2 チャンク）｜外部モデル：応答中 1.8 秒
+    状態：差し込み中（残り 2 チャンク）｜外部モデル：受信中 1.8 秒
+
+In 返答 (the external model's reply), the words already injected and spoken are
+cyan, the rest dim, and words dropped by an interruption struck through.
 
 Other threads only record into it (cheap, under a lock); nothing here touches MLX.
 When stdout is not a terminal, only the log lines are printed.
@@ -33,8 +37,9 @@ BARS = " ▁▂▃▄▅▆▇█"
 VOICED = 2  # bar level from which a voice counts as sounding, for 重なり (a provisional threshold)
 FRAMES = 75  # about 10 s of 133 ms frames
 LABEL = 8  # display columns for the row labels
-FOOTER_LINES = 8
+FOOTER_LINES = 9
 CYAN, MAGENTA, YELLOW, RED, DIM, RESET = "\033[36m", "\033[35m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
+STRUCK = "\033[2;9m"  # dim, struck through
 
 
 def _width(text: str) -> int:
@@ -55,6 +60,38 @@ def _head(text: str, columns: int) -> str:
 def _tail(text: str, columns: int) -> str:
     """The end of ``text`` that fits in ``columns``."""
     return _head(text[::-1], columns)[::-1]
+
+
+def _styled(parts: list[tuple[str, str]], columns: int, end: bool = False) -> str:
+    """``(text, style)`` parts cut to ``columns``: the start, or the end with ``end``."""
+    chars = [(ch, style) for text, style in parts for ch in _printable(text)]
+    if end:
+        chars.reverse()
+    kept, used = [], 0
+    for ch, style in chars:
+        used += _width(ch)
+        if used > columns:
+            break
+        kept.append((ch, style))
+    if end:
+        kept.reverse()
+    out, current = [], ""
+    for ch, style in kept:
+        if style != current:
+            out.append(RESET + style)
+            current = style
+        out.append(ch)
+    return "".join(out) + RESET
+
+
+def _index_after(text: str, n: int) -> int:
+    """The index in ``text`` after its first ``n`` non-space characters."""
+    for i, ch in enumerate(text):
+        if n <= 0:
+            return i
+        if not ch.isspace():
+            n -= 1
+    return len(text)
 
 
 def _printable(text: str) -> str:
@@ -87,6 +124,9 @@ class View:
         self._llm = ""  # waiting / streaming / ""
         self._llm_since = 0.0
         self._llm_owner = None  # the reply whose state is shown
+        self._reply = ""  # its words so far
+        self._spoken = 0  # non-space characters injected since it started
+        self._dropped = False  # an interruption dropped its words not yet spoken
         self._drawn = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -104,6 +144,8 @@ class View:
     def haru_text(self, text: str, forced: bool) -> None:
         with self._lock:
             self._haru.append((text, forced))
+            if forced:
+                self._spoken += sum(not ch.isspace() for ch in text)
 
     def partial(self, text: str) -> None:
         with self._lock:
@@ -112,6 +154,7 @@ class View:
     def interrupted(self) -> None:
         with self._lock:
             self._interrupted = True
+            self._dropped = True
             self._haru.append(("…（遮られた）", False))
         self.say(f"{DIM}[割り込み：差し込みを止めた]{RESET}")
 
@@ -131,11 +174,18 @@ class View:
         with self._lock:
             if state == "waiting":
                 self._llm_owner = owner
+                self._reply, self._spoken, self._dropped = "", 0, False
             elif owner is not self._llm_owner:
                 return
             if state != "streaming" or self._llm != "streaming":
                 self._llm_since = time.monotonic()
             self._llm = state
+
+    def reply(self, text: str, owner: object) -> None:
+        """More words of the external model's reply ``owner``."""
+        with self._lock:
+            if owner is self._llm_owner:
+                self._reply += text
 
     def _log_haru(self) -> None:
         """Move Haru's words so far from the footer to the log."""
@@ -188,7 +238,8 @@ class View:
         state = self._state()
         with self._lock:
             frames = list(self._frames)
-            haru_said = _printable("".join(text for text, _ in self._haru))
+            haru_parts = [(text, CYAN if forced else "") for text, forced in self._haru]
+            reply, spoken, dropped = _printable(self._reply), self._spoken, self._dropped
             partial = _printable(self._partial)
         columns = shutil.get_terminal_size().columns - 1
         span = max(10, min(FRAMES, columns - LABEL))
@@ -200,14 +251,18 @@ class View:
         marks = "".join(
             {"|": MAGENTA + "|", "=": CYAN + "=", "X": RED + "X"}.get(m, m) + RESET for _, _, m in frames
         )
-        tail = _tail(haru_said, columns - _width("Haru："))
+        # the reply: keep the boundary between spoken and not yet spoken in view
+        cut = _index_after(reply, spoken)
+        shown = len(_tail(reply[:cut], (columns - _width("返答：")) // 3)) if _width(reply) > columns else cut
+        reply_parts = [(reply[cut - shown:cut], CYAN), (reply[cut:], STRUCK if dropped else DIM)]
         lines = [
             DIM + "─" * (LABEL + span - 12) + f" 直近 {span * 0.133:.0f} 秒" + RESET,
             _label("あなた") + user,
             _label("Haru") + haru,
             _label("重なり") + YELLOW + both + RESET,
             _label("文字") + marks,
-            "Haru：" + tail,
+            "Haru：" + _styled(haru_parts, columns - _width("Haru："), end=True),
+            "返答：" + _styled(reply_parts, columns - _width("返答：")),
             _head("認識中：" + partial, columns),
             _head("状態：" + state, columns),
         ]
