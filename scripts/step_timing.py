@@ -35,7 +35,6 @@ from haru_mlx.audio import load_audio, prepare_reference
 from haru_mlx.prompt import card_templates, render_card
 
 SAMPLE_RATE = 24_000
-BLOCKS = 20  # feed() calls per frame, as in NativeServer.measure_step
 WARMUP_FRAMES = 16  # silent frames stepped back to back before the clock starts, as LocalBackend warms up
 
 # Lines for the synthetic user (macOS `say`); only used without --user.
@@ -95,6 +94,7 @@ def main() -> None:
     parser.add_argument("--user", type=Path, help="user audio (default: a synthetic `say` conversation)")
     parser.add_argument("--reference", type=Path, help="voice clip of the model (default: none)")
     parser.add_argument("--warm-ms", type=float, default=30.0, help="busy-wait this long before a frame is due")
+    parser.add_argument("--blocks", type=int, default=20, help="feed() calls per frame (20 as in NativeServer.measure_step)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, help="output directory (default: runs/stage0-<time>)")
     args = parser.parse_args()
@@ -137,7 +137,7 @@ def main() -> None:
     for _ in range(WARMUP_FRAMES):
         model_audio.append(session.step(silence).audio)
 
-    block_samples = frame_samples // BLOCKS
+    block_samples = frame_samples // args.blocks
     warm = args.warm_ms / 1000
     records = []
     t0 = time.perf_counter()
@@ -147,8 +147,8 @@ def main() -> None:
             for k in range(frames_total):
                 frame_start = t0 + k * period
                 feed_seconds = 0.0
-                for i in range(BLOCKS):
-                    due = frame_start + (i + 1) * period / BLOCKS
+                for i in range(args.blocks):
+                    due = frame_start + (i + 1) * period / args.blocks
                     if due - time.perf_counter() > warm:
                         time.sleep(max(0.0, due - warm - time.perf_counter()))
                     while time.perf_counter() < due:  # keep the CPU awake
@@ -193,6 +193,7 @@ def main() -> None:
             "reference": str(args.reference) if args.reference else None,
             "user": str(args.user) if args.user else "synthetic (say -v Kyoko)",
             "warm_ms": args.warm_ms,
+            "blocks": args.blocks,
             "seed": args.seed,
         },
         "load_seconds": round(load_seconds, 1),
