@@ -238,8 +238,8 @@ class Conversation:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Talk with Haru; the external model decides what it says.")
-    parser.add_argument("--llm-model", default="deepseek-v4.1-flash")
-    parser.add_argument("--llm-reasoning", default="low", help="reasoning_effort sent to the API ('' to omit)")
+    parser.add_argument("--llm-model", default="deepseek-v4.1-flash", help="any model on OpenCode Go, e.g. glm-5.3-flash")
+    parser.add_argument("--llm-reasoning", default="none", help="reasoning_effort sent to the API ('' to omit)")
     parser.add_argument("--llm-base-url", default=DEFAULT_BASE_URL, help="any OpenAI-compatible API (LM Studio, ...)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
