@@ -11,6 +11,7 @@
 
 - 環境構築：`uv sync`（Python 3.12）
 - 段階 0 の計測：`uv run python scripts/step_timing.py --minutes 10 --blocks 4`
+- 段階 1 の記録（オフライン）：`uv run python scripts/free_speech.py --user audio/user/<録音> --reference audio/reference/<参照音声>`（省略すると合成音声・参照音声なし）
 - 初回はモデル（約 10GB）を Hugging Face から取得するため 20 分以上かかる。
 
 ## このリポジトリ固有の決まり
@@ -19,7 +20,7 @@
 - **MLX の呼び出しは、モデルを読み込んだスレッドからだけ行う。** 外部 API の呼び出しは非同期（asyncio）の側に置き、モデルのスレッドを止めない。
 - **Haru が担えるかもしれないことは、先に Haru で試す。** VAD などの外部の仕組みは、Haru では足りないと分かってからの予備にする。
 - **PoC であり、UX が最優先。** 合否は耳で聞いて判断する。
-- 音声（参照音声・録音）は使う権利のあるものだけ使う。計測の出力は `runs/` に置く。
+- 音声（参照音声・録音）は使う権利のあるものだけ使い、`audio/` に置く。計測の出力は `runs/` に置く。
 
 ## ミスの再発防止
 
