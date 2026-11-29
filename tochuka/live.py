@@ -113,8 +113,7 @@ class Conversation:
         self.injector.user_talking = True
         self.log.write("asr_partial", text=text)
         if self.injector.busy and len(text) >= self.interrupt_chars:
-            self._cancel.set()
-            self.injector.clear()
+            self._stop_reply()
             with self._lock:
                 self.haru_said = self.haru_said.rstrip() + "…（遮られた）"
             self.log.write("interrupt", text=text)
@@ -136,7 +135,11 @@ class Conversation:
         threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
 
     def close(self) -> None:
-        """Stop the external model's running reply (the conversation ends)."""
+        """The conversation ends: stop the external model's running reply."""
+        self._stop_reply()
+
+    def _stop_reply(self) -> None:
+        """Cancel the running reply and drop its words not yet spoken."""
         self._cancel.set()
         self.injector.clear()
 
@@ -144,6 +147,11 @@ class Conversation:
         started = time.monotonic()
         self.log.write("llm_start")
         buffer, reply, first = "", "", True
+
+        def inject(phrase: str) -> None:
+            self.injector.push_text(phrase)
+            self.log.write("inject", text=phrase)
+
         try:
             for delta in self.model.stream(messages, cancel):
                 if first:
@@ -155,11 +163,9 @@ class Conversation:
                 for phrase in phrases:
                     if cancel.is_set():
                         return
-                    self.injector.push_text(phrase)
-                    self.log.write("inject", text=phrase)
+                    inject(phrase)
             if buffer.strip() and not cancel.is_set():
-                self.injector.push_text(buffer.strip())
-                self.log.write("inject", text=buffer.strip())
+                inject(buffer.strip())
         except Exception as error:  # a failed turn must not end the conversation
             self.log.write("llm_error", message=str(error))
             print(f"\n{DIM}[外部モデルのエラー：{error}]{RESET}", flush=True)
@@ -210,16 +216,17 @@ def main() -> None:
         frame = session.step(silence)
 
     mic: queue.Queue[np.ndarray] = queue.Queue(maxsize=MIC_QUEUE_BLOCKS)
-    dropped = [0]
+    dropped = 0  # microphone blocks dropped because Haru fell behind
     player = Player(frame_samples=frame_samples)
     player.push(frame.audio)
     recorded_user, recorded_haru = [], [frame.audio]
 
     def callback(indata, outdata, frames, when, status) -> None:
+        nonlocal dropped
         if mic.full():
             try:
                 mic.get_nowait()
-                dropped[0] += 1
+                dropped += 1
             except queue.Empty:
                 pass
         mic.put_nowait(indata[:, 0].copy())
@@ -253,7 +260,7 @@ def main() -> None:
     finally:
         speech.stop()
         conversation.close()
-        log.write("end", dropped_mic_blocks=dropped[0])
+        log.write("end", dropped_mic_blocks=dropped)
 
     log.close()
     user = np.concatenate(recorded_user) if recorded_user else np.zeros(0, dtype=np.float32)
