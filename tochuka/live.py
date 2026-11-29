@@ -65,20 +65,31 @@ class Log:
             self._file.close()
 
 
-def load_reference(paths: list[Path], log: Log) -> np.ndarray:
+def load_reference(paths: list[Path]) -> tuple[np.ndarray, float]:
     """Haru's voice from one speaker's recordings: each trimmed of silence, then joined.
 
-    Haru keeps the last 180 s.
+    Haru keeps the last 180 s. Returns the clip and the joined length in seconds.
+    Exits, before the model is loaded, on a file that cannot be read or is silent,
+    or when less than 3 s of voice remains.
     """
-    joined = np.concatenate([trim_silence(load_audio(path)) for path in paths])
+    clips = []
+    for path in paths:
+        try:
+            clip = trim_silence(load_audio(path))
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"参照音声 {path} を読めません：{error}") from error
+        if not len(clip):
+            raise SystemExit(f"参照音声 {path} は無音です（-45 dBFS 未満）")
+        clips.append(clip)
+    joined = np.concatenate(clips)
     reference = prepare_reference(joined)
     seconds, used = len(joined) / SAMPLE_RATE, len(reference) / SAMPLE_RATE
-    log.write("reference", files=[str(p) for p in paths], seconds=round(seconds, 1), used_seconds=round(used, 1))
     low, high = REFERENCE_SECONDS
-    note = (f"（短すぎます。{low:.0f} 秒以上が必要）" if used < low
-            else f"（{high:.0f} 秒を超えた分は前から削りました）" if seconds > high else "")
+    if used < low:
+        raise SystemExit(f"参照音声が {used:.1f} 秒しかありません。{low:.0f} 秒以上にしてください")
+    note = f"（{high:.0f} 秒を超えた分は前から削りました）" if seconds > high else ""
     print(f"参照音声：{len(paths)} 本、{used:.1f} 秒{note}", flush=True)
-    return reference
+    return reference, seconds
 
 
 class Player:
@@ -218,11 +229,15 @@ def main() -> None:
                         help="frames to let Haru choose when to speak before the injection starts anyway")
     args = parser.parse_args()
 
+    reference, reference_seconds = load_reference(args.reference) if args.reference else (None, 0.0)
+
     out = Path("runs") / f"live-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
     log = Log(out / "events.jsonl")
 
-    reference = load_reference(args.reference, log) if args.reference else None
+    if args.reference:
+        log.write("reference", files=[str(p) for p in args.reference], seconds=round(reference_seconds, 1),
+                  used_seconds=round(len(reference) / SAMPLE_RATE, 1))
     print("loading Haru ...", flush=True)
     model = HaruModel.from_pretrained("higurashi-ai/Haru-4B", quantize=None if args.quantize == "none" else 8)
     frame_samples = model.config.frame_samples
