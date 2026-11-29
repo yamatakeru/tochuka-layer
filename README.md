@@ -25,4 +25,8 @@ Haru の声は参照音声で変えられる（`--reference audio/reference/voic
 Ctrl-C で終了すると、録音とイベントログを `runs/live-<時刻>/` に保存する。
 
 [設計と検証結果](docs/overview.md) · [用語集](GLOSSARY.md)  
-Haru-4B と MLX 実装の開発元：[higurashi](https://github.com/higurashi-ai/Haru)
+Haru-4B と MLX 実装の開発元：[higurashi](https://github.com/higurashi-ai/Haru)（Apache License 2.0）
+
+## ライセンス
+
+[Apache License 2.0](LICENSE)。Haru-4B の重みとコードは含まず、実行時に上流から取得する。
