@@ -33,6 +33,7 @@ import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from haru_mlx import DuplexConfig, DuplexSession, HaruModel
+from haru_mlx.audio import load_audio, prepare_reference, trim_silence
 from haru_mlx.prompt import card_templates, render_card
 
 from .asr import MacSpeech
@@ -44,6 +45,7 @@ SAMPLE_RATE = 24_000
 BLOCK = 800  # microphone samples per callback: 4 per frame (stage 0)
 WARMUP_FRAMES = 16
 MIC_QUEUE_BLOCKS = 30  # about 1 s; if Haru falls further behind, the oldest audio is dropped
+REFERENCE_SECONDS = (3.0, 180.0)  # what Haru expects of a voice reference (haru_mlx.audio)
 
 
 class Log:
@@ -61,6 +63,33 @@ class Log:
     def close(self) -> None:
         with self._lock:
             self._file.close()
+
+
+def load_reference(paths: list[Path]) -> tuple[np.ndarray, float]:
+    """Haru's voice from one speaker's recordings: each trimmed of silence, then joined.
+
+    Haru keeps the last 180 s. Returns the clip and the joined length in seconds.
+    Exits, before the model is loaded, on a file that cannot be read or is silent,
+    or when less than 3 s of voice remains.
+    """
+    clips = []
+    for path in paths:
+        try:
+            clip = trim_silence(load_audio(path))
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"参照音声 {path} を読めません：{error}") from error
+        if not len(clip):
+            raise SystemExit(f"参照音声 {path} は無音です（-45 dBFS 未満）")
+        clips.append(clip)
+    joined = np.concatenate(clips)
+    reference = prepare_reference(joined)
+    seconds, used = len(joined) / SAMPLE_RATE, len(reference) / SAMPLE_RATE
+    low, high = REFERENCE_SECONDS
+    if used < low:
+        raise SystemExit(f"参照音声が {used:.1f} 秒しかありません。{low:.0f} 秒以上にしてください")
+    note = f"（{high:.0f} 秒を超えた分は前から削りました）" if seconds > high else ""
+    print(f"参照音声：{len(paths)} 本、{used:.1f} 秒{note}", flush=True)
+    return reference, seconds
 
 
 class Player:
@@ -190,6 +219,8 @@ def main() -> None:
     parser.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
     parser.add_argument("--persona", type=Path, help="text file describing Haru, for the external model")
     parser.add_argument("--card", default="chat", help="Haru's character card in haru_mlx's ja.json")
+    parser.add_argument("--reference", type=Path, nargs="+",
+                        help="Haru's voice: recordings of one speaker, 3-180 s in all (several files are joined)")
     parser.add_argument("--quantize", choices=("8", "none"), default="8")
     parser.add_argument("--interrupt-chars", type=int, default=4,
                         help="user text this long while Haru speaks injected words stops the injection")
@@ -198,16 +229,21 @@ def main() -> None:
                         help="frames to let Haru choose when to speak before the injection starts anyway")
     args = parser.parse_args()
 
+    reference, reference_seconds = load_reference(args.reference) if args.reference else (None, 0.0)
+
     out = Path("runs") / f"live-{datetime.now():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
     log = Log(out / "events.jsonl")
 
+    if args.reference:
+        log.write("reference", files=[str(p) for p in args.reference], seconds=round(reference_seconds, 1),
+                  used_seconds=round(len(reference) / SAMPLE_RATE, 1))
     print("loading Haru ...", flush=True)
     model = HaruModel.from_pretrained("higurashi-ai/Haru-4B", quantize=None if args.quantize == "none" else 8)
     frame_samples = model.config.frame_samples
     cards = json.loads((resources.files("haru_mlx") / "assets" / "cards" / "ja.json").read_text(encoding="utf-8"))
     card = render_card(cards[args.card], card_templates()["templates"]["ja"])
-    session = DuplexSession(model, system_prompt=card, config=DuplexConfig())
+    session = DuplexSession(model, system_prompt=card, reference=reference, config=DuplexConfig())
 
     injector = Injector(model.tokenizer, session.pad_id, session.eop_id, max_wait_frames=args.max_wait_frames)
     haru_session.sample_token = injector.sample_token
