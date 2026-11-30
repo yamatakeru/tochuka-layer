@@ -2,6 +2,10 @@
 
 [Haru-4B](https://huggingface.co/higurashi-ai/Haru-4B) に層として寄生し、外部の言語モデルの思考を差し込む macOS 向けの音声対話クライアント。相づちや話し始めの反射は Haru に任せつつ、外部モデルが生成した返答を句ごとに Haru の発話ストリームへ流し込む。Haru 本体の変更や追加学習は不要。
 
+<img src="docs/images/layer.png" width="836" alt="Haru のコマの流れの図。Haru は「明日」「は」と自分の文字で話し始め、次の話し出しのあと、層が Haru の「晴れ」「だよ」の代わりに外部モデルの「雨」「です」を次の文字に入れる。">
+
+1 列が 1 コマ（133ms）の例。外部モデルの返答を待つあいだは Haru が自分の言葉で話し、次の話し出しから層が外部モデルの言葉を差し込む。緑の枠は、差し込まなければ Haru が続けたはずの言葉の例。[higurashi のブログ](https://blog.higurashi.ai/melte/haru4b-ja/)の図をもとに作図。
+
 ## 起動
 
 Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に宿主となる Haru-4B のモデルをダウンロードする（約 10 GB）。マイクと音声認識へのアクセス許可が必要。

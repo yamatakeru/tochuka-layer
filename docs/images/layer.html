@@ -1,0 +1,163 @@
+<!doctype html>
+<!-- README の図の原本。layer.png は docs/images で次のコマンドで書き出す（ウィンドウはカードの実寸 836×632 に合わせる）
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --hide-scrollbars \
+    --force-device-scale-factor=2 --window-size=836,632 --default-background-color=00000000 \
+    --screenshot=layer.png "file://$PWD/layer.html"
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #1c1c1e; --tile: #2c2c2f; --line: #5a5a60; --dim: #9a9aa0; --fg: #f4f4f5;
+    --haru: #2f9e77; --ext: #f2c14e; --voice: #e07a4a; --user: #7b6cf0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: transparent; font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", -apple-system, sans-serif; }
+  .card { width: fit-content; padding: 26px 40px 22px 28px; background: var(--bg); color: var(--fg); border-radius: 20px; position: relative; }
+  .grid { display: grid; grid-template-columns: 92px 56px repeat(3, 72px) 26px repeat(4, 72px);
+          grid-template-rows: 54px 44px 52px 31px 32px 24px 50px 24px 52px 32px 32px;
+          column-gap: 10px; row-gap: 8px; align-items: center; }
+  .label { color: var(--dim); font-size: 16px; }
+  .tok { height: 100%; border-radius: 9px; display: flex; align-items: center; justify-content: center;
+         font-size: 18px; background: var(--tile); color: var(--dim); position: relative; z-index: 1; }
+  .tok.haru { background: var(--haru); color: #fff; font-weight: 700; }
+  .tok.ext { background: var(--ext); color: #1c1c1e; font-weight: 700; }
+  .tok.slim { border-radius: 7px; }
+  .tok.voice.on { background: var(--voice); }
+  .tok.user.on { background: var(--user); }
+  .on::after { content: ""; position: absolute; inset: var(--wave-inset, 9px 12px); opacity: .6;
+    background: repeating-linear-gradient(90deg, #fff 0 3px, transparent 3px 7px);
+    -webkit-mask: linear-gradient(transparent 0, #000 30%, #000 70%, transparent 100%); }
+  .proposal { position: absolute; height: 26px; border-radius: 7px; border: 2px solid var(--haru); background: var(--bg); color: var(--haru);
+              font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: center; z-index: 3; }
+  .gap { text-align: center; color: var(--dim); font-size: 20px; letter-spacing: 1px; }
+  .arrow { text-align: center; color: var(--line); font-size: 20px; line-height: 1; }
+  .arrow.ext { color: var(--ext); font-size: 24px; }
+  .lm { height: 100%; border-radius: 11px; background: var(--tile); border: 1px solid var(--line);
+        display: flex; align-items: center; justify-content: center; font-size: 18px; }
+  .box { height: 100%; border-radius: 11px; background: var(--tile); border: 1px solid var(--line); padding: 0 16px;
+         font-size: 16px; display: flex; align-items: center; justify-content: center; gap: 12px; white-space: nowrap; }
+  .box .q { color: var(--dim); }
+  .box.ext { border-color: var(--ext); }
+  .box.user { border-color: var(--user); justify-self: start; }
+  .frame { position: absolute; border: 2px dashed var(--ext); border-radius: 14px; z-index: 0; }
+  .frame .tag { position: absolute; top: -12px; left: 14px; background: var(--ext); color: #1c1c1e; font-size: 15px; font-weight: 700;
+                padding: 0 8px; line-height: 22px; border-radius: 6px; }
+  svg { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 2; }
+  .legend { display: grid; grid-template-columns: repeat(3, max-content); column-gap: 30px; row-gap: 10px; margin-top: 22px;
+            color: var(--dim); font-size: 15px; }
+  .legend > span { display: flex; align-items: center; }
+  .sw { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; border-radius: 5px;
+        margin-right: 8px; font-size: 11px; position: relative; color: var(--dim); background: var(--tile); padding: 0 4px; }
+  .sw.outline { background: var(--bg); border: 2px solid var(--haru); min-width: 30px; }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <div class="grid" id="grid"></div>
+  <div class="legend">
+    <span><span class="sw" style="background: var(--haru)"></span>Haru の文字</span>
+    <span><span class="sw" style="background: var(--ext)"></span>外部モデルの文字</span>
+    <span><span class="sw outline"></span>Haru が選ぶはずだった文字</span>
+    <span><span class="sw">PAD</span>文字なし</span>
+    <span><span class="sw">EOP</span>話し出しの合図</span>
+    <span><span class="sw on" style="background: var(--voice); width: 34px; --wave-inset: 5px 7px"></span>声あり</span>
+  </div>
+</div>
+<script>
+// 1 列が 1 コマ。"gap" は時間の省略。出力（次の文字・次の声）は次の列の入力（文字・Haru の声）に戻る。
+// proposal は、層が差し替えなければ Haru が出していたであろう文字（例示）。
+const frames = [
+  { text: ["pad", "EOP"], voice: 0, user: 1 },
+  { text: ["haru", "明日"], voice: 0, user: 0 },
+  { text: ["haru", "は"], voice: 1, user: 0 },
+  "gap",
+  { text: ["pad", "EOP"], voice: 0, user: 0 },
+  { text: ["ext", "雨"], proposal: "晴れ", voice: 0, user: 0 },
+  { text: ["ext", "です"], proposal: "だよ", voice: 1, user: 0 },
+  { text: ["pad", "PAD"], voice: 1, user: 0 },
+];
+const QUIET = { text: ["pad", "PAD"], voice: 0 };  // 図の外・省略の直後の列が受け取る入力
+const LABEL = 1, FIRST = 3, COLS = frames.length;
+const R = { top: 1, down: 2, next: 3, nextVoice: 5, up1: 6, lm: 7, up2: 8, text: 9, voice: 10, user: 11 };
+
+const grid = document.getElementById("grid");
+const card = document.getElementById("card");
+const el = (cls, ...children) => {
+  const e = document.createElement("div");
+  e.className = cls;
+  for (const c of children) e.append(c);
+  return e;
+};
+const span = (cls, text) => { const s = document.createElement("span"); s.className = cls; s.textContent = text; return s; };
+const put = (e, col, row, width = 1) => { e.style.gridColumn = `${col} / span ${width}`; e.style.gridRow = row; grid.append(e); return e; };
+const eachFrame = (row, fn, gapMark = false) => frames.forEach((f, i) => {
+  if (f === "gap") { if (gapMark) put(el("gap", "⋯"), FIRST + i, row); } else fn(f, FIRST + i, i);
+});
+const token = ([kind, word]) => el(kind === "pad" ? "tok" : `tok ${kind}`, word);
+const previous = (i) => (i === 0 || frames[i - 1] === "gap" ? QUIET : frames[i - 1]);
+const arrows = (row) => eachFrame(row, (f, col) => put(el("arrow", "↑"), col, row));
+const voice = (cls, on) => el(`tok slim ${cls}` + (on ? " on" : ""));
+const extCols = frames.map((f, i) => (f !== "gap" && f.proposal ? FIRST + i : 0)).filter(Boolean);
+
+// 上段：音声認識 → 外部モデル（外部モデルは差し込むコマの真上）
+const asr = put(el("box user", "音声認識", span("q", "「明日の天気は？」")), LABEL, R.top, FIRST + 3 - LABEL);
+const ext = put(el("box ext", "外部モデル", span("q", "「雨です。」")), extCols[0], R.top, COLS - (extCols[0] - FIRST));
+for (const col of extCols) put(el("arrow ext", "↓"), col, R.down);
+
+// 出力：層は次の文字だけに触れる
+put(el("label", "次の文字"), LABEL, R.next);
+const next = [];
+eachFrame(R.next, (f, col, i) => next.push([put(token(f.text), col, R.next), f]), true);
+put(el("label", "次の声"), LABEL, R.nextVoice);
+eachFrame(R.nextVoice, (f, col) => put(voice("voice", f.voice), col, R.nextVoice));
+arrows(R.up1);
+put(el("label", "Haru"), LABEL, R.lm);
+put(el("lm", "言語モデル"), FIRST, R.lm, COLS);
+arrows(R.up2);
+
+// 入力：一つ前のコマの出力（文字は差し替えた後のもの）
+put(el("label", "文字"), LABEL, R.text);
+eachFrame(R.text, (f, col, i) => put(token(previous(i).text), col, R.text), true);
+put(el("label", "Haru の声"), LABEL, R.voice);
+eachFrame(R.voice, (f, col, i) => put(voice("voice", previous(i).voice), col, R.voice));
+put(el("label", "あなたの声"), LABEL, R.user);
+let userTile;
+eachFrame(R.user, (f, col, i) => { const t = put(voice("user", f.user), col, R.user); if (i === 0) userTile = t; });
+
+// 配置が決まってから測って描くもの：層の枠、Haru が選ぶはずだった文字、線
+const rect = (e) => { const r = e.getBoundingClientRect(), c = card.getBoundingClientRect(); return { x: r.left - c.left, y: r.top - c.top, w: r.width, h: r.height }; };
+const first = rect(next[0][0]), last = rect(next[next.length - 1][0]);
+const PAD = 19, bottom = first.y + first.h + PAD;
+const frame = el("frame", span("tag", "層"));
+Object.assign(frame.style, { left: `${first.x - PAD}px`, top: `${first.y - PAD}px`,
+                             width: `${last.x + last.w - first.x + 2 * PAD}px`, height: `${first.h + 2 * PAD}px` });
+card.append(frame);
+for (const [tile, f] of next) {
+  if (!f.proposal) continue;
+  const t = rect(tile), chip = el("proposal", f.proposal);
+  Object.assign(chip.style, { left: `${t.x + 8}px`, width: `${t.w - 16}px`, top: `${bottom - 13}px` });
+  card.append(chip);
+}
+
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.createElementNS(NS, "svg");
+const line = (d, color, width = 1.5) => {
+  const p = document.createElementNS(NS, "path");
+  p.setAttribute("d", d); p.setAttribute("fill", "none"); p.setAttribute("stroke", color); p.setAttribute("stroke-width", width);
+  svg.append(p);
+};
+const headAt = (d, color) => { const p = document.createElementNS(NS, "path"); p.setAttribute("d", d); p.setAttribute("fill", color); svg.append(p); };
+// 音声認識 → 外部モデル：省略の上を渡る 1 本の矢印
+const s = rect(asr), e = rect(ext), my = s.y + s.h / 2;
+line(`M ${s.x + s.w + 10} ${my} H ${e.x - 10}`, "#6a6a70");
+headAt(`M ${e.x - 4} ${my} l -9 -5 v 10 z`, "#6a6a70");
+// あなたの声 → 音声認識：箱の下辺の中央へ
+const u = rect(userTile), gx = s.x + s.w / 2, uy = u.y + u.h / 2, r = 8;
+line(`M ${u.x - 3} ${uy} H ${gx + r} Q ${gx} ${uy} ${gx} ${uy - r} V ${s.y + s.h + 10}`, "#7b6cf0");
+headAt(`M ${gx} ${s.y + s.h + 2} l -5 9 h 10 z`, "#7b6cf0");
+card.append(svg);
+</script>
+</body>
+</html>
