@@ -1,10 +1,10 @@
 """The user's words as text: macOS speech recognition, on this Mac only.
 
-Listens to the default microphone on its own (AVAudioEngine), next to the
-PortAudio stream that feeds Haru. Partial results arrive while the user talks;
-an utterance ends when the text has not changed for ``silence_seconds``. Each
-utterance runs in a fresh recognition request (a request is limited to about a
-minute).
+Hears the same microphone audio as Haru: the PortAudio callback passes each
+block to ``feed``, so the microphone is opened only once. Partial results
+arrive while the user talks; an utterance ends when the text has not changed
+for ``silence_seconds``. Each utterance runs in a fresh recognition request (a
+request is limited to about a minute).
 """
 
 # PyObjC fills these modules at runtime, so their classes are invisible to pyright.
@@ -12,12 +12,14 @@ minute).
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from collections.abc import Callable
 
 import AVFoundation
 import Foundation
+import numpy as np
 import Speech
 
 
@@ -26,6 +28,7 @@ class MacSpeech:
         self,
         on_partial: Callable[[str], None],
         on_utterance: Callable[[str], None],
+        sample_rate: int,
         locale: str = "ja-JP",
         silence_seconds: float = 0.7,
     ):
@@ -37,7 +40,11 @@ class MacSpeech:
         if self.recognizer is None or not self.recognizer.isAvailable():
             raise RuntimeError(f"speech recognition for {locale} is not available")
         self.recognizer.setQueue_(Foundation.NSOperationQueue.alloc().init())
-        self.engine = AVFoundation.AVAudioEngine.alloc().init()
+        self._format = AVFoundation.AVAudioFormat.alloc().initWithCommonFormat_sampleRate_channels_interleaved_(
+            AVFoundation.AVAudioPCMFormatFloat32, float(sample_rate), 1, False
+        )
+        self._audio: queue.SimpleQueue[np.ndarray | None] = queue.SimpleQueue()
+        self._listening = threading.Event()
         self._lock = threading.Lock()
         self._request = None
         self._task = None
@@ -52,28 +59,37 @@ class MacSpeech:
         if status != Speech.SFSpeechRecognizerAuthorizationStatusAuthorized:
             raise RuntimeError(f"speech recognition is not authorized (status {status})")
         self._new_request()
-        node = self.engine.inputNode()
-        node.installTapOnBus_bufferSize_format_block_(0, 1024, node.outputFormatForBus_(0), self._tap)
-        self.engine.prepare()
-        ok, error = self.engine.startAndReturnError_(None)
-        if not ok:
-            raise RuntimeError(f"could not start the microphone for speech recognition: {error}")
+        threading.Thread(target=self._append, daemon=True).start()
         threading.Thread(target=self._watch, daemon=True).start()
+        self._listening.set()
+
+    def feed(self, block: np.ndarray) -> None:
+        """Hand over one block of mono float32 microphone audio; safe from the audio callback.
+
+        Audio before ``start`` or after ``stop`` is dropped.
+        """
+        if self._listening.is_set():
+            self._audio.put(block)
 
     def stop(self) -> None:
+        self._listening.clear()
         self._stop.set()
-        self.engine.inputNode().removeTapOnBus_(0)
-        self.engine.stop()
+        self._audio.put(None)
         with self._lock:
             if self._request is not None:
                 self._request.endAudio()
 
     # ------------------------------------------------------------ internals
 
-    def _tap(self, buffer, when) -> None:
-        request = self._request
-        if request is not None:
-            request.appendAudioPCMBuffer_(buffer)
+    def _append(self) -> None:
+        """Pass the fed audio to the current recognition request, on its own thread."""
+        while (block := self._audio.get()) is not None:
+            buffer = AVFoundation.AVAudioPCMBuffer.alloc().initWithPCMFormat_frameCapacity_(self._format, len(block))
+            buffer.setFrameLength_(len(block))
+            buffer.floatChannelData()[0][0 : len(block)] = block
+            request = self._request
+            if request is not None:
+                request.appendAudioPCMBuffer_(buffer)
 
     def _new_request(self, after_silence: bool = False) -> str | None:
         """Start a fresh recognition request and return the old one's text.
