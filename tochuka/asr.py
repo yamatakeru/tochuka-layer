@@ -13,6 +13,7 @@ request is limited to about a minute).
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from collections.abc import Callable
 import AVFoundation
 import Foundation
 import numpy as np
+import objc
 import Speech
 
 
@@ -82,14 +84,27 @@ class MacSpeech:
     # ------------------------------------------------------------ internals
 
     def _append(self) -> None:
-        """Pass the fed audio to the current recognition request, on its own thread."""
+        """Pass the fed audio to the current recognition request, on its own thread.
+
+        A block that fails is skipped (the first failure is printed), so one error does not
+        silence recognition for the rest of the conversation.
+        """
+        failed = False
         while (block := self._audio.get()) is not None:
-            buffer = AVFoundation.AVAudioPCMBuffer.alloc().initWithPCMFormat_frameCapacity_(self._format, len(block))
-            buffer.setFrameLength_(len(block))
-            buffer.floatChannelData()[0][0 : len(block)] = block
-            request = self._request
-            if request is not None:
-                request.appendAudioPCMBuffer_(buffer)
+            try:
+                with objc.autorelease_pool():  # this thread is ours, so Cocoa does not drain one for it
+                    buffer = AVFoundation.AVAudioPCMBuffer.alloc().initWithPCMFormat_frameCapacity_(
+                        self._format, len(block)
+                    )
+                    buffer.setFrameLength_(len(block))
+                    buffer.floatChannelData()[0][0 : len(block)] = block
+                    request = self._request
+                    if request is not None:
+                        request.appendAudioPCMBuffer_(buffer)
+            except Exception as error:  # noqa: BLE001 -- a failed block must not stop recognition
+                if not failed:
+                    print(f"speech recognition skipped audio: {error!r}", file=sys.stderr)
+                    failed = True
 
     def _new_request(self, after_silence: bool = False) -> str | None:
         """Start a fresh recognition request and return the old one's text.
