@@ -382,9 +382,10 @@ def main() -> None:
                     frame = session.step()
                     player.push(frame.audio)
                     recorded_haru.append(frame.audio)
-                    forced = injector.last_forced
+                    forced = injector.last_choice == "inserted"
                     log.write("frame", index=frame.index, token=frame.token,
-                              type=kinds.get(frame.token, "text"), forced=forced, text=frame.text,
+                              type=kinds.get(frame.token, "text"), choice=injector.last_choice,
+                              waiting=injector.last_waiting, text=frame.text,
                               step_ms=round(frame.seconds * 1000, 1))
                     if frame.text.strip():
                         conversation.haru_text(frame.text, forced)

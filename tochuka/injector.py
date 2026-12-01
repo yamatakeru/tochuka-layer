@@ -16,12 +16,22 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from typing import Literal
 
 import mlx.core as mx
 import numpy as np
 from haru_mlx.sampling import sample_token as _haru_sample_token
 
 PUNCTUATION = "、。！？!?…"
+
+Choice = Literal["free", "gated", "timeout", "inserted"]
+"""How the token of a frame was chosen.
+
+- ``free``: Haru chose among all tokens (no chunk waiting, Haru finishing a chunk of its own, or Haru alone).
+- ``gated``: chunks were waiting, so Haru chose only between PAD and EOP.
+- ``timeout``: chunks had waited longer than ``max_wait_frames``, so EOP was put in instead of Haru's choice.
+- ``inserted``: a token of the external model's chunk.
+"""
 
 
 class Injector:
@@ -37,7 +47,8 @@ class Injector:
         self._haru_mid_chunk = False
         self._waited = 0
         self.user_talking = False
-        self.last_forced = False  # whether the token of the latest frame was forced
+        self.last_choice: Choice = "free"  # how the token of the latest frame was chosen
+        self.last_waiting = 0  # chunks waiting, not yet started, just before that token was chosen
 
     # ------------------------------------------------ called from other threads
 
@@ -69,15 +80,17 @@ class Injector:
 
     def sample_token(self, logits, temperature=0.7, top_k=25, top_p=1.0, key=None):
         with self._lock:
+            self.last_waiting = len(self._pending)
             if self._current:
-                self.last_forced = True
+                self.last_choice = "inserted"
                 return _token_array(self._current.pop(0))
-            self.last_forced = False
             if self._pending and not self._haru_mid_chunk:
                 self._waited += 1
                 if self._waited > self.max_wait_frames and not self.user_talking:
+                    self.last_choice = "timeout"
                     token = self.eop_id
                 else:
+                    self.last_choice = "gated"
                     masked = mx.full(logits.shape, -mx.inf, dtype=logits.dtype)
                     masked[:, self._silent_ids] = logits[:, self._silent_ids]
                     token = _as_int(_haru_sample_token(masked, temperature, top_k, top_p, key))
@@ -85,6 +98,7 @@ class Injector:
                     self._current = self._pending.popleft()
                     self._waited = 0
                 return _token_array(token)
+            self.last_choice = "free"
         sampled = _haru_sample_token(logits, temperature, top_k, top_p, key)
         token = _as_int(sampled)
         self._haru_mid_chunk = token not in (self.pad_id, self.eop_id)
