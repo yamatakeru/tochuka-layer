@@ -10,10 +10,15 @@ shows the conversation, with a live view of the last seconds below it
 ``runs/live-<time>/`` (``events.jsonl``, ``conversation.wav`` with you left and
 Haru right).
 
+``--list-devices`` lists the microphones and speakers; ``--input-device`` and
+``--output-device`` pick one by number or part of its name.
+
 Threads: PortAudio's callback only moves audio in and out of buffers; the main
 thread owns the model (MLX) and steps Haru as each 133 ms of microphone audio
 arrives; speech recognition and the external model run on their own threads
-and talk to the model thread only through the :class:`Injector`.
+and talk to the model thread only through the :class:`Injector`. Speech
+recognition gets the same microphone blocks from the callback, so it hears what
+Haru hears and does not wait when Haru falls behind.
 """
 
 from __future__ import annotations
@@ -236,6 +241,22 @@ class Conversation:
                            seconds=round(time.monotonic() - started, 2))
 
 
+def device_arg(value: str) -> int | str:
+    """A device number, or part of its name (as in ``--list-devices``)."""
+    return int(value) if value.isdigit() else value
+
+
+def resolve_device(device: int | str | None, kind: str) -> dict:
+    """The input or output device to use (the system default for None); raises ValueError."""
+    try:
+        info = sd.query_devices(device, kind)
+        check = sd.check_input_settings if kind == "input" else sd.check_output_settings
+        check(device=info["index"], channels=1, samplerate=SAMPLE_RATE, dtype="float32")
+    except (ValueError, sd.PortAudioError) as error:
+        raise ValueError(f"{kind} device {device!r}: {error} (see --list-devices)") from error
+    return info
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Talk with Haru; the external model decides what it says.")
     parser.add_argument("--llm-model", default="deepseek-v4.1-flash", help="any model on OpenCode Go, e.g. glm-5.3-flash")
@@ -255,13 +276,26 @@ def main() -> None:
     parser.add_argument("--silence", type=float, default=0.7, help="seconds without new words that end your utterance")
     parser.add_argument("--max-wait-frames", type=int, default=15,
                         help="frames to let Haru choose when to speak before the injection starts anyway")
+    parser.add_argument("--list-devices", action="store_true", help="list the microphones and speakers, then exit")
+    parser.add_argument("--input-device", type=device_arg, help="microphone: number or part of the name")
+    parser.add_argument("--output-device", type=device_arg, help="speaker: number or part of the name")
     args = parser.parse_args()
+
+    if args.list_devices:
+        print(sd.query_devices())
+        return
+    try:  # before loading Haru, so a typo fails at once
+        mic_device = resolve_device(args.input_device, "input")
+        speaker_device = resolve_device(args.output_device, "output")
+    except ValueError as error:
+        parser.error(str(error))
 
     reference, reference_seconds = load_reference(args.reference) if args.reference else (None, 0.0)
 
     out = Path("runs") / f"live-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
     log = Log(out / "events.jsonl")
+    log.write("devices", input=mic_device["name"], output=speaker_device["name"])
 
     if reference is not None:
         log.write("reference", files=[str(p) for p in args.reference], seconds=round(reference_seconds, 1),
@@ -308,19 +342,23 @@ def main() -> None:
                 dropped += 1
             except queue.Empty:
                 pass
-        mic.put_nowait(indata[:, 0].copy())
+        block = indata[:, 0].copy()
+        mic.put_nowait(block)
+        speech.feed(block)
         outdata[:, 0] = player.read(frames)
 
-    speech = MacSpeech(conversation.user_partial, conversation.user_utterance, silence_seconds=args.silence)
+    speech = MacSpeech(conversation.user_partial, conversation.user_utterance, sample_rate=SAMPLE_RATE,
+                       silence_seconds=args.silence)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())  # end at a frame boundary, not inside PortAudio
-    stream = sd.Stream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1, dtype="float32", callback=callback)
+    stream = sd.Stream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1, dtype="float32", callback=callback,
+                       device=(mic_device["index"], speaker_device["index"]))
     try:
         with stream:
             speech.start()
             print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{llm_name}\n", flush=True)
             view.start()
-            # Starting up can stall for seconds (speech recognition opening the microphone); the audio
+            # Starting up can stall for seconds (cause unconfirmed; see docs/overview.md); the audio
             # queued meanwhile is stale. Processed now, it would make Haru produce frames ahead of
             # time and every later frame would play that much late.
             while True:

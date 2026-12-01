@@ -16,7 +16,7 @@ OPENCODE_API_KEY=...
 uv run --env-file .env python -m tochuka.live
 ```
 
-音声認識は macOS 上で行う。OpenCode Go に送るのは音声ではなく、文字起こしを含む会話履歴。既定のモデルは `deepseek-v4.1-flash`（`reasoning_effort=none`）。モデルは `--llm-model` で変えられ、OpenCode Go で使えるモデルなら何でも指定できる（例：`--llm-model glm-5.3-flash`）。外部 API を使わずに入出力を確認するには `uv run python -m tochuka.live --echo` を使う。推論の強さは `--llm-reasoning`（`none`・`low` など）で変えられる。層を使わない Haru 単体の会話（比較用のベースライン）は `uv run python -m tochuka.live --haru-only`。
+音声認識は macOS 上で行う。OpenCode Go に送るのは音声ではなく、文字起こしを含む会話履歴。既定のモデルは `deepseek-v4.1-flash`（`reasoning_effort=none`）。モデルは `--llm-model` で変えられ、OpenCode Go で使えるモデルなら何でも指定できる（例：`--llm-model glm-5.3-flash`）。外部 API を使わずに入出力を確認するには `uv run python -m tochuka.live --echo` を使う。推論の強さは `--llm-reasoning`（`none`・`low` など）で変えられる。層を使わない Haru 単体の会話（比較用のベースライン）は `uv run python -m tochuka.live --haru-only`。マイクとスピーカーは `--input-device`・`--output-device`（番号か名前の一部）で指定でき、一覧は `uv run python -m tochuka.live --list-devices` で出る。省略すると macOS の既定を使う。
 
 端末には会話のログが流れ、その下に直近 10 秒のあなたと Haru の声の大きさ、重なり、Haru の文字ストリーム、外部モデルの返答とその差し込みの進み具合、音声認識の途中結果、層と外部モデルの状態を表示する。記号と色の凡例は起動時に表示する。
 
