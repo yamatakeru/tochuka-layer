@@ -36,8 +36,7 @@ CONTEXT = {  # what the conversation is, and names to spell our way (docs: stt/c
     "general": [{"key": "domain", "value": "雑談"}, {"key": "agent name", "value": "ハル"}],
     "terms": ["ハル"],
 }
-PING_SECONDS = 5.0  # without audio this long, ping: a quarter of the server's idle timeout (20 s), as the docs suggest
-SILENT_SECONDS = 15.0  # no response (not even a pong) for this long: the connection is lost
+SILENT_SECONDS = 15.0  # no response for this long (one comes about every second): the connection is lost
 QUEUE_BLOCKS = 90  # about 3 s of microphone audio; more waiting than this is dropped
 CLOSE_SECONDS = 1.0  # closing a stream gives up on the server's reply after this long
 
@@ -63,7 +62,7 @@ class SonioxError(Exception):
     pass
 
 
-LOST = (OSError, WebSocketException, SonioxError, ValueError)  # a stream ended by these is replaced
+LOST = (OSError, WebSocketException, SonioxError)  # a stream ended by these is replaced
 
 
 class Transcript:
@@ -96,7 +95,7 @@ class Transcript:
     def flush(self, sent_ms: float) -> None:
         """The stream ended early: what was shown ends the utterance."""
         if self.shown.strip():
-            self.final = self.shown
+            self.final = self.shown  # speech_end_ms stays at the last final word, so late_ms may be overstated
         self._end(sent_ms)
 
     def _end(self, sent_ms: float) -> None:
@@ -146,7 +145,6 @@ class SonioxSpeech:
         self._task: asyncio.Task | None = None
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._sent_samples = 0  # in the current stream
-        self._streams = 0  # started so far
 
     def start(self) -> None:
         self._task = self._loop.create_task(self._run())
@@ -178,6 +176,8 @@ class SonioxSpeech:
             self._loop.run_until_complete(self._task)
         except asyncio.CancelledError:
             pass
+        except Exception as error:  # noqa: BLE001 -- a bug: say so, rather than go deaf without a word
+            self.on_error(f"音声認識（Soniox）が止まりました：{error!r}")
         finally:
             self._loop.close()
 
@@ -208,28 +208,32 @@ class SonioxSpeech:
 
         Cancelling skips the flush: at the end of the conversation the words go nowhere.
         """
-        wait = 1.0
+        task = self._task
+        assert task is not None
+        wait, first = 1.0, True
         while True:
             started = time.monotonic()
             try:
-                await self._stream()
+                await self._stream(drop_queued=not first)
             except* LOST as lost:
                 self.on_error(f"音声認識（Soniox）の接続が切れました：{lost.exceptions[0]}")
+            if task.cancelling():  # a stream failing as ``stop`` cancels: the TaskGroup drops the cancel
+                raise asyncio.CancelledError
+            first = False
             self.transcript.flush(self._sent_ms)
             if time.monotonic() - started > 30:  # it had been working: retry soon
                 wait = 1.0
             await asyncio.sleep(wait)
             wait = min(wait * 2, 10.0)
 
-    async def _stream(self) -> None:
+    async def _stream(self, drop_queued: bool) -> None:
+        """One stream. ``drop_queued``: audio queued since the last attempt is stale (its words were
+        already cut off); on the first attempt it is the user's first words."""
         ws = await connect(self.url, additional_headers={"Authorization": f"Bearer {self.key}"}, open_timeout=10)
         try:
             await ws.send(json.dumps(self._start_request()))
             self._sent_samples = 0
-            self._streams += 1
-            # Audio queued while connecting at startup is the user's first words; while the
-            # last stream was down, it is stale (its words were already cut off).
-            while self._streams > 1 and not self._audio.empty():
+            while drop_queued and not self._audio.empty():
                 self._audio.get_nowait()
             async with asyncio.TaskGroup() as tasks:  # one failing cancels the other
                 sender = tasks.create_task(self._send(ws))
@@ -246,25 +250,21 @@ class SonioxSpeech:
                     message = await ws.recv()
             except TimeoutError as error:
                 raise SonioxError(f"no response for {SILENT_SECONDS:.0f} s") from error
-            response = json.loads(message)
+            try:
+                response = json.loads(message)
+            except ValueError as error:
+                raise SonioxError(f"not JSON: {message[:80]!r}") from error
             if response.get("error_code"):
                 raise SonioxError(f"{response.get('error_code')} {response.get('error_type')}: "
                                   f"{response.get('error_message')}")
-            if response.get("type") == "pong":
-                continue
             self.transcript.response(response.get("tokens", []), self._sent_ms)
             if response.get("finished"):
                 return
 
     async def _send(self, ws: ClientConnection) -> None:
-        """Send the microphone audio as 16-bit PCM; ping when there has been none for a while."""
+        """Send the microphone audio as 16-bit PCM. No keepalive: a block comes every ~33 ms."""
         while True:
-            try:
-                async with asyncio.timeout(PING_SECONDS):
-                    block = await self._audio.get()
-            except TimeoutError:
-                await ws.send(json.dumps({"type": "ping"}))
-                continue
+            block = await self._audio.get()
             await ws.send((np.clip(block, -1.0, 1.0) * 32767).astype("<i2").tobytes())
             self._sent_samples += len(block)
 

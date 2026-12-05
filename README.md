@@ -6,7 +6,7 @@
 
 Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に宿主となる Haru-4B のモデルをダウンロードする（約 10 GB）。マイクへのアクセス許可が必要（`--asr mac` では音声認識も）。
 
-リポジトリ直下の `.env` に OpenCode Go の API キーを設定する。
+リポジトリ直下の `.env` に OpenCode Go と Soniox の API キーを設定する。
 
 ```dotenv
 OPENCODE_API_KEY=...

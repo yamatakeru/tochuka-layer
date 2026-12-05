@@ -42,6 +42,9 @@ def main() -> None:
         parser.error(f"{args.wav}: {rate} Hz; the live client records {SAMPLE_RATE} Hz")
     user = audio[: int(args.seconds * rate) if args.seconds is not None else None, 0]
     user = np.concatenate([user, np.zeros(int(args.tail * rate), dtype=np.float32)])
+    key = os.environ.get(soniox.KEY_ENV, "")
+    if args.asr == "soniox" and not key:
+        parser.error(f"{soniox.KEY_ENV} is not set (run with --env-file .env), or use --asr mac")
 
     out = Path("runs") / f"asr-replay-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
     out.mkdir(parents=True)
@@ -67,8 +70,7 @@ def main() -> None:
         print(message, file=sys.stderr, flush=True)
 
     if args.asr == "soniox":
-        speech = soniox.SonioxSpeech(on_partial, on_utterance, SAMPLE_RATE, os.environ.get(soniox.KEY_ENV, ""),
-                                     on_error=on_error)
+        speech = soniox.SonioxSpeech(on_partial, on_utterance, SAMPLE_RATE, key, on_error=on_error)
     else:
         from tochuka.asr import MacSpeech
 
@@ -80,8 +82,9 @@ def main() -> None:
             speech.feed(user[i:i + BLOCK])
             time.sleep(max(0.0, started + (i + BLOCK) / rate - time.monotonic()))
     finally:
-        speech.stop()
-        time.sleep(0.5)  # let the last callbacks land
+        speech.stop()  # Soniox: returns after its last callback
+        if args.asr == "mac":
+            time.sleep(0.5)  # let the last callbacks land
         log.close()
     print(f"-> {out}", file=sys.stderr)
 
