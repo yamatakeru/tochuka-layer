@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import json
 import queue
+import socket
 import sys
 import threading
 import time
@@ -139,9 +140,11 @@ class SonioxSpeech:
         self._stop = threading.Event()
         self._ws: ClientConnection | None = None
         self._sent_samples = 0  # in the current stream
+        self._streams = 0  # started so far
+        self._worker = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        threading.Thread(target=self._run, daemon=True).start()
+        self._worker.start()
         self._listening.set()
 
     def feed(self, block: np.ndarray) -> None:
@@ -154,11 +157,14 @@ class SonioxSpeech:
                 self._audio.put_nowait(block)
 
     def stop(self) -> None:
+        """End the stream; returns once no more callbacks will come (or after a few seconds)."""
         self._listening.clear()
         self._stop.set()
         ws = self._ws
         if ws is not None:
-            ws.close()
+            _abort(ws)
+        if self._worker.is_alive():
+            self._worker.join(timeout=3.0)
 
     # ------------------------------------------------------------ internals
 
@@ -192,7 +198,8 @@ class SonioxSpeech:
                     self.on_error(f"音声認識（Soniox）の接続が切れました：{error}")
             finally:
                 self._ws = None
-                self.transcript.flush(self._sent_ms)
+                if not self._stop.is_set():  # at the end of the conversation the words go nowhere
+                    self.transcript.flush(self._sent_ms)
             if time.monotonic() - started > 30:  # it had been working: retry soon
                 wait = 1.0
             if self._stop.wait(wait):
@@ -205,7 +212,10 @@ class SonioxSpeech:
             self._ws = ws
             ws.send(json.dumps(self._start_request()))
             self._sent_samples = 0
-            while not self._audio.empty():  # audio from while there was no stream is stale
+            self._streams += 1
+            # Audio queued while connecting at startup is the user's first words; while the
+            # last stream was down, it is stale (its words were already cut off).
+            while self._streams > 1 and not self._audio.empty():
                 self._audio.get_nowait()
             ended = threading.Event()
             sender = threading.Thread(target=self._send, args=(ws, ended), daemon=True)
@@ -227,6 +237,9 @@ class SonioxSpeech:
             finally:
                 ended.set()
                 sender.join(timeout=1.0)  # so it stops counting before the next stream resets the count
+                if sender.is_alive():  # stuck in a send to a stalled network: closing would wait on it
+                    _abort(ws)
+                    sender.join(timeout=1.0)
 
     def _send(self, ws: ClientConnection, ended: threading.Event) -> None:
         """Send the microphone audio as 16-bit PCM, with a ping every few seconds."""
@@ -244,3 +257,10 @@ class SonioxSpeech:
                     next_ping += PING_SECONDS
         except (OSError, WebSocketException):
             pass  # the reading side sees the connection end and reconnects
+
+
+def _abort(ws: ClientConnection) -> None:
+    """Break the connection at once. ``close()`` would wait for a send stuck on a stalled
+    network (it holds the same lock); shutting the socket down makes that send fail."""
+    with contextlib.suppress(OSError):
+        ws.socket.shutdown(socket.SHUT_RDWR)
