@@ -12,7 +12,8 @@
 - 環境構築：`uv sync`（Python 3.12）
 - 段階 0 の計測：`uv run python scripts/step_timing.py --minutes 10 --blocks 4`
 - 段階 1 の記録（オフライン）：`uv run python scripts/free_speech.py --user audio/user/<録音> --reference audio/reference/<参照音声>`（省略すると合成音声・参照音声なし）
-- 対話版：`uv run --env-file .env python -m tochuka.live`（`.env` に `OPENCODE_API_KEY`。`--echo` で外部モデルなし。機器は `--list-devices` で一覧、`--input-device`・`--output-device` で指定）
+- 対話版：`uv run --env-file .env python -m tochuka.live`（`.env` に `OPENCODE_API_KEY` と `SONIOX_API_KEY`。`--echo` で外部モデルなし、`--asr mac` で macOS の音声認識。機器は `--list-devices` で一覧、`--input-device`・`--output-device` で指定）
+- 音声認識だけを録音で試す：`uv run --env-file .env python scripts/asr_replay.py runs/live-<時刻>/conversation.wav`
 - 初回はモデル（約 10GB）を Hugging Face から取得するため 20 分以上かかる。
 
 ## このリポジトリ固有の決まり
