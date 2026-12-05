@@ -34,13 +34,13 @@ def main() -> None:
     parser.add_argument("wav", type=Path)
     parser.add_argument("--asr", choices=("soniox", "mac"), default="soniox")
     parser.add_argument("--seconds", type=float, help="play at most this much")
-    parser.add_argument("--tail", type=float, default=3.0, help="seconds of silence after the recording")
+    parser.add_argument("--tail", type=float, default=3.0, help="seconds of silence after the recording; keep it above the endpoint delay (1.5 s), or the last utterance may be lost")
     args = parser.parse_args()
 
     audio, rate = sf.read(args.wav, dtype="float32", always_2d=True)
     if rate != SAMPLE_RATE:
         parser.error(f"{args.wav}: {rate} Hz; the live client records {SAMPLE_RATE} Hz")
-    user = audio[: int(args.seconds * rate) if args.seconds else None, 0]
+    user = audio[: int(args.seconds * rate) if args.seconds is not None else None, 0]
     user = np.concatenate([user, np.zeros(int(args.tail * rate), dtype=np.float32)])
 
     out = Path("runs") / f"asr-replay-{datetime.now().astimezone():%Y%m%d-%H%M%S}"
