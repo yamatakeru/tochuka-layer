@@ -13,6 +13,9 @@ Haru right).
 ``--list-devices`` lists the microphones and speakers; ``--input-device`` and
 ``--output-device`` pick one by number or part of its name.
 
+Speech recognition is Soniox (:mod:`tochuka.soniox`, ``SONIOX_API_KEY`` in
+``.env``); ``--asr mac`` uses macOS's own instead (:mod:`tochuka.asr`).
+
 Threads: PortAudio's callback only moves audio in and out of buffers; the main
 thread owns the model (MLX) and steps Haru as each 133 ms of microphone audio
 arrives; speech recognition and the external model run on their own threads
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import signal
 import sys
@@ -43,6 +47,7 @@ from haru_mlx import DuplexConfig, DuplexSession, HaruModel
 from haru_mlx.audio import load_audio, prepare_reference, trim_silence
 from haru_mlx.prompt import card_templates, render_card
 
+from . import soniox
 from .asr import MacSpeech
 from .injector import Injector, split_phrases
 from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
@@ -169,7 +174,8 @@ class Conversation:
     # ------------------------------------------------ from speech recognition
 
     def user_partial(self, text: str) -> None:
-        self.injector.user_talking = True
+        """The utterance so far; "" when the recognizer withdrew the words it had shown."""
+        self.injector.user_talking = bool(text)
         self.log.write("asr_partial", text=text)
         self.view.partial(text)
         if self.injector.busy and len(text) >= self.interrupt_chars:
@@ -179,10 +185,11 @@ class Conversation:
             self.log.write("interrupt", text=text)
             self.view.interrupted()
 
-    def user_utterance(self, text: str) -> None:
+    def user_utterance(self, text: str, **timing: int) -> None:
+        """The user finished speaking; ``timing`` is how late it came, if the recognizer knows (Soniox)."""
         self.injector.user_talking = False
         self.view.utterance(text)
-        self.log.write("asr_utterance", text=text)
+        self.log.write("asr_utterance", text=text, **timing)
         self._cancel.set()
         with self._lock:
             said = self.haru_said.strip()
@@ -195,6 +202,10 @@ class Conversation:
             return
         self._cancel = cancel = threading.Event()
         threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
+
+    def asr_error(self, message: str) -> None:
+        self.log.write("asr_error", message=message)
+        self.view.say(f"{DIM}[{message}]{RESET}")
 
     def close(self) -> None:
         """The conversation ends: stop the external model's running reply."""
@@ -273,7 +284,19 @@ def main() -> None:
     parser.add_argument("--quantize", choices=("8", "none"), default="8")
     parser.add_argument("--interrupt-chars", type=int, default=4,
                         help="user text this long while Haru speaks injected words stops the injection")
-    parser.add_argument("--silence", type=float, default=0.7, help="seconds without new words that end your utterance")
+    parser.add_argument("--asr", choices=("soniox", "mac"), default="soniox",
+                        help="speech recognition: Soniox (needs SONIOX_API_KEY) or macOS's own, on this Mac")
+    parser.add_argument("--soniox-url", default=soniox.DEFAULT_URL,
+                        help="Soniox's region (Japan: wss://stt-rt.jp.soniox.com/transcribe-websocket)")
+    defaults = soniox.Endpoint()
+    parser.add_argument("--endpoint-delay", type=int, default=defaults.max_delay_ms,
+                        help="Soniox: most ms after your speech ends before your utterance ends (500-3000)")
+    parser.add_argument("--endpoint-level", type=int, choices=range(4), default=defaults.latency_level,
+                        help="Soniox: how much sooner than its default your utterance ends (0-3)")
+    parser.add_argument("--endpoint-sensitivity", type=float, default=defaults.sensitivity,
+                        help="Soniox: how readily your utterance ends (-1.0 to 1.0)")
+    parser.add_argument("--silence", type=float, default=0.7,
+                        help="--asr mac only: seconds without new words that end your utterance")
     parser.add_argument("--max-wait-frames", type=int, default=15,
                         help="frames to let Haru choose when to speak before the injection starts anyway")
     parser.add_argument("--list-devices", action="store_true", help="list the microphones and speakers, then exit")
@@ -289,6 +312,14 @@ def main() -> None:
         speaker_device = resolve_device(args.output_device, "output")
     except ValueError as error:
         parser.error(str(error))
+    try:
+        endpoint = soniox.Endpoint(args.endpoint_delay, args.endpoint_level, args.endpoint_sensitivity)
+    except ValueError as error:
+        parser.error(str(error))
+    soniox_key = os.environ.get(soniox.KEY_ENV, "")
+    if args.asr == "soniox" and not soniox_key:
+        parser.error(f"{soniox.KEY_ENV} がありません（.env に書いて --env-file .env で起動）。"
+                     "macOS の音声認識で話すなら --asr mac")
 
     reference, reference_seconds = load_reference(args.reference) if args.reference else (None, 0.0)
 
@@ -316,7 +347,7 @@ def main() -> None:
         llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
                                                       reasoning_effort=args.llm_reasoning or None)
         llm_name = "echo" if args.echo else args.llm_model
-    log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name)
+    log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr)
     view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
     kinds = {session.pad_id: "pad", session.eop_id: "eop"}
@@ -347,8 +378,14 @@ def main() -> None:
         speech.feed(block)
         outdata[:, 0] = player.read(frames)
 
-    speech = MacSpeech(conversation.user_partial, conversation.user_utterance, sample_rate=SAMPLE_RATE,
-                       silence_seconds=args.silence)
+    if args.asr == "soniox":
+        log.write("asr", url=args.soniox_url, model=soniox.MODEL, endpoint=vars(endpoint))
+        speech = soniox.SonioxSpeech(conversation.user_partial, conversation.user_utterance, SAMPLE_RATE,
+                                     soniox_key, url=args.soniox_url, endpoint=endpoint,
+                                     on_error=conversation.asr_error)
+    else:
+        speech = MacSpeech(conversation.user_partial, conversation.user_utterance, sample_rate=SAMPLE_RATE,
+                           silence_seconds=args.silence)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())  # end at a frame boundary, not inside PortAudio
     stream = sd.Stream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1, dtype="float32", callback=callback,

@@ -12,6 +12,7 @@ dependencies = [
     "pyobjc-framework-speech>=13.1",
     "sounddevice>=0.5.6",
     "soundfile>=0.13",
+    "websockets>=17.4",
 ]
 
 [tool.uv]
