@@ -5,11 +5,13 @@ Haru is untouched: ``haru_mlx.session.sample_token`` is replaced from outside by
 
 The shape follows Haru's own stream (stage 1): a chunk is a few text tokens
 right after an EOP, followed by PAD while the voice catches up. With chunks
-waiting, the injector lets Haru choose only between PAD and EOP, so Haru still
-decides *when* to speak; on the frame after its EOP the chunk's tokens are
-forced one per frame. If Haru is in the middle of a chunk of its own words, it
-is allowed to finish it first (the external model takes over at the next
-chunk).
+waiting, the injector lets Haru choose only between PAD and EOP; once Haru has
+been silent for ``max_wait_frames`` PAD frames, the layer puts in the EOP
+itself, unless the user is talking (#24: waiting for Haru to choose left
+silences of about 2 s, even mid-reply). On the frame after the EOP the chunk's
+tokens are forced one per frame. If Haru is in the middle of a chunk of its own
+words, it is allowed to finish it first (the external model takes over at the
+next chunk).
 """
 
 from __future__ import annotations
@@ -23,24 +25,26 @@ import numpy as np
 from haru_mlx.sampling import sample_token as _haru_sample_token
 
 PUNCTUATION = "、。！？!?…"
+MAX_WAIT_FRAMES = 4  # chosen by ear among 0, 2 and 4 (#24); 0 broke the voice
 
-Choice = Literal["free", "gated", "timeout", "inserted"]
+Choice = Literal["free", "gated", "layer_eop", "inserted"]
 """How the token of a frame was chosen.
 
 - ``free``: Haru chose among all tokens (no chunk waiting, Haru finishing a chunk of its own, or Haru alone).
 - ``gated``: chunks were waiting, so Haru chose only between PAD and EOP.
-- ``timeout``: chunks had waited longer than ``max_wait_frames``, so EOP was put in instead of Haru's choice.
+- ``layer_eop``: Haru had stayed silent for ``max_wait_frames`` with chunks waiting, so the layer put in EOP.
 - ``inserted``: a token of the external model's chunk.
 """
 
 
 class Injector:
-    def __init__(self, tokenizer, pad_id: int, eop_id: int, max_chunk_tokens: int = 10, max_wait_frames: int = 15):
+    def __init__(self, tokenizer, pad_id: int, eop_id: int, max_chunk_tokens: int = 10,
+                 max_wait_frames: int = MAX_WAIT_FRAMES):
         self.tokenizer = tokenizer
         self.pad_id, self.eop_id = pad_id, eop_id
         self._silent_ids = mx.array([pad_id, eop_id], dtype=mx.int32)
         self.max_chunk_tokens = max_chunk_tokens
-        self.max_wait_frames = max_wait_frames  # force EOP after this long, unless the user is talking
+        self.max_wait_frames = max_wait_frames  # PAD frames before the layer's EOP, unless the user is talking
         self._lock = threading.Lock()
         self._pending: deque[list[int]] = deque()
         self._current: list[int] = []
@@ -65,6 +69,7 @@ class Injector:
         with self._lock:
             self._pending.clear()
             self._current = []
+            self._waited = 0  # or the next reply would start before Haru has had its frames
 
     @property
     def busy(self) -> bool:
@@ -87,7 +92,7 @@ class Injector:
             if self._pending and not self._haru_mid_chunk:
                 self._waited += 1
                 if self._waited > self.max_wait_frames and not self.user_talking:
-                    self.last_choice = "timeout"
+                    self.last_choice = "layer_eop"
                     token = self.eop_id
                 else:
                     self.last_choice = "gated"
