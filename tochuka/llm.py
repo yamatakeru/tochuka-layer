@@ -16,25 +16,16 @@ import httpx
 DEFAULT_BASE_URL = "https://opencode.ai/zen/go/v1"
 KEY_ENV = "OPENCODE_API_KEY"
 
-SYSTEM_PROMPT = """\
-あなたは、声でリアルタイムに会話する音声キャラクター「ハル」が次に話す言葉を考える役です。
-相手の発言に対して、ハルが次に話す言葉だけを出力してください。
-- 話し言葉の日本語で、短く。1〜3 文、全体で 60 字程度まで。
-- 句読点（、。？！）でこまめに区切る。
-- 記号・絵文字・括弧・箇条書き・ト書きは使わない。
-- 冒頭に「えーと」「あー」などのつなぎ言葉を入れない。つなぎはハル自身が先に言っているので、その続きとして自然につながるように話す。
-- 会話の記録で、ハルの発言が途中で遮られている場合（末尾に「…（遮られた）」）、言えなかった内容を繰り返すかは文脈で判断する。
-"""
-
 
 class ChatModel:
-    def __init__(self, model: str, base_url: str = DEFAULT_BASE_URL, persona: str = "", max_tokens: int = 400,
+    def __init__(self, model: str, system: str, base_url: str = DEFAULT_BASE_URL, max_tokens: int = 400,
                  reasoning_effort: str | None = "none"):
+        """``system`` is the system prompt (``[external]`` in the config)."""
         self.model = model
         if not base_url.startswith(("https://", "http://")):
             raise ValueError(f"base URL must be http(s): {base_url}")
         self.base_url = base_url.rstrip("/")
-        self.system = SYSTEM_PROMPT + (f"\nハルの人物像：\n{persona}\n" if persona else "")
+        self.system = system
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort  # reasoning tokens count toward max_tokens
         self.key = os.environ.get(KEY_ENV, "")

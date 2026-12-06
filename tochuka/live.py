@@ -41,7 +41,6 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from importlib import resources
 from pathlib import Path
 
 import haru_mlx.session as haru_session
@@ -50,9 +49,8 @@ import sounddevice as sd
 import soundfile as sf
 from haru_mlx import DuplexConfig, DuplexSession, HaruModel
 from haru_mlx.audio import load_audio, prepare_reference, trim_silence
-from haru_mlx.prompt import card_templates, render_card
 
-from . import soniox
+from . import config, soniox
 from .aio import STOP_SECONDS, EventLoop
 from .asr import MacSpeech
 from .injector import Injector, split_phrases
@@ -299,8 +297,8 @@ def main() -> None:
     mode.add_argument("--echo", action="store_true", help="no external model: Haru repeats you (wiring check)")
     mode.add_argument("--haru-only", action="store_true",
                       help="Haru alone, without the layer (a baseline): nothing is injected, no external model")
-    parser.add_argument("--persona", type=Path, help="text file describing Haru, for the external model")
-    parser.add_argument("--card", default="chat", help="Haru's character card in haru_mlx's ja.json")
+    parser.add_argument("--config", type=Path, default=config.DEFAULT_PATH,
+                        help="prompts for Haru and the external model (TOML; see config/default.toml)")
     parser.add_argument("--reference", type=Path, nargs="+",
                         help="Haru's voice: recordings of one speaker, 3-180 s in all (several files are joined)")
     parser.add_argument("--quantize", choices=("8", "none"), default="8")
@@ -330,6 +328,7 @@ def main() -> None:
         print(sd.query_devices())
         return
     try:  # before loading Haru, so a typo fails at once
+        prompts = config.load(args.config)
         mic_device = resolve_device(args.input_device, "input")
         speaker_device = resolve_device(args.output_device, "output")
     except ValueError as error:
@@ -356,20 +355,18 @@ def main() -> None:
     print("loading Haru ...", flush=True)
     model = HaruModel.from_pretrained("higurashi-ai/Haru-4B", quantize=None if args.quantize == "none" else 8)
     frame_samples = model.config.frame_samples
-    cards = json.loads((resources.files("haru_mlx") / "assets" / "cards" / "ja.json").read_text(encoding="utf-8"))
-    card = render_card(cards[args.card], card_templates()["templates"]["ja"])
-    session = DuplexSession(model, system_prompt=card, reference=reference, config=DuplexConfig())
+    session = DuplexSession(model, system_prompt=prompts.haru, reference=reference, config=DuplexConfig())
 
     injector = Injector(model.tokenizer, session.pad_id, session.eop_id, max_wait_frames=args.max_wait_frames)
-    persona = args.persona.read_text(encoding="utf-8") if args.persona else ""
     if args.haru_only:  # Haru samples its own tokens; the injector only reports an empty state to the view
         llm, llm_name = None, "なし（Haru 単体）"
     else:
         haru_session.sample_token = injector.sample_token
-        llm = EchoModel() if args.echo else ChatModel(args.llm_model, args.llm_base_url, persona,
+        llm = EchoModel() if args.echo else ChatModel(args.llm_model, prompts.external, args.llm_base_url,
                                                       reasoning_effort=args.llm_reasoning or None)
         llm_name = "echo" if args.echo else args.llm_model
     log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr)
+    log.write("prompts", config=str(args.config), haru=prompts.haru, external=prompts.external)
     view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
     aio = EventLoop()
