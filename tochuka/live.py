@@ -76,7 +76,7 @@ class Log:
     def write(self, kind: str, **fields) -> None:
         record = {"t": round(time.monotonic() - self.started, 3), "kind": kind, **fields}
         with self._lock:
-            if not self._file.closed:  # a reply that outlived the loop's stop may still finish
+            if not self._file.closed:  # a reply that did not end within the loop's stop may still write
                 self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def close(self) -> None:
@@ -174,6 +174,7 @@ class Conversation:
         self.haru_said = ""  # Haru's words since the user's last utterance
         self._lock = threading.Lock()  # haru_said, shared with the model thread
         self._reply_task: asyncio.Task | None = None
+        self._closed = False
 
     # ------------------------------------------------ from the model thread
 
@@ -209,7 +210,7 @@ class Conversation:
             self.history.append({"role": "user", "content": text})
             self.haru_said = ""
             messages = list(self.history[-40:])
-        if self.model is None:  # Haru alone
+        if self.model is None or self._closed:  # Haru alone, or a late utterance (macOS) after the end
             return
         self._reply_task = asyncio.get_running_loop().create_task(self._reply(messages))
 
@@ -219,6 +220,7 @@ class Conversation:
 
     async def close(self) -> None:
         """The conversation ends: stop the running reply, and let go of the external model's connection."""
+        self._closed = True
         self._cancel_reply()
         if self._reply_task is not None:
             await asyncio.wait([self._reply_task])
@@ -263,8 +265,9 @@ class Conversation:
             cancelled = True
             raise
         except Exception as error:  # noqa: BLE001 -- a failed turn must not end the conversation
-            self.log.write("llm_error", message=str(error))
-            self.view.say(f"{DIM}[外部モデルのエラー：{error}]{RESET}")
+            message = f"{type(error).__name__}: {error}"  # httpx's timeouts have no message of their own
+            self.log.write("llm_error", message=message)
+            self.view.say(f"{DIM}[外部モデルのエラー：{message}]{RESET}")
         finally:
             self.view.llm("", owner)
             self.log.write("llm_done", text=reply, cancelled=cancelled,
@@ -453,7 +456,7 @@ def main() -> None:
                     user_rms = 0.0
     finally:
         speech.stop()
-        with contextlib.suppress(TimeoutError):
+        with contextlib.suppress(Exception):  # whatever happens, save the recording
             aio.wait(conversation.close(), STOP_SECONDS)
         aio.stop()
         view.stop()

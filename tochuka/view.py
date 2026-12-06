@@ -229,7 +229,7 @@ class View:
             if self.enabled:
                 sys.stdout.write("\033[?25h\n")
                 sys.stdout.flush()
-            self.enabled = False  # later lines (a reply thread finishing) are printed plainly
+            self.enabled = False  # later lines (the end's own messages) are printed plainly
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
