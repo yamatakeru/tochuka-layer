@@ -53,7 +53,7 @@ from haru_mlx.audio import load_audio, prepare_reference, trim_silence
 from . import config, soniox
 from .aio import STOP_SECONDS, EventLoop
 from .asr import MacSpeech
-from .injector import Injector, split_phrases
+from .injector import MAX_WAIT_FRAMES, Injector, split_phrases
 from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
 from .view import DIM, RESET, View
 
@@ -317,8 +317,9 @@ def main() -> None:
                         help="Soniox: how readily your utterance ends (-1.0 to 1.0)")
     parser.add_argument("--silence", type=float, default=0.7,
                         help="--asr mac only: seconds without new words that end your utterance")
-    parser.add_argument("--max-wait-frames", type=int, default=15,
-                        help="frames to let Haru choose when to speak before the injection starts anyway")
+    parser.add_argument("--max-wait-frames", type=int, default=MAX_WAIT_FRAMES,
+                        help="PAD frames Haru may stay silent, with the external model's words waiting, "
+                             "before the layer starts them (Haru may start them sooner)")
     parser.add_argument("--list-devices", action="store_true", help="list the microphones and speakers, then exit")
     parser.add_argument("--input-device", type=device_arg, help="microphone: number or part of the name")
     parser.add_argument("--output-device", type=device_arg, help="speaker: number or part of the name")
@@ -365,7 +366,8 @@ def main() -> None:
         llm = EchoModel() if args.echo else ChatModel(args.llm_model, prompts.external, args.llm_base_url,
                                                       reasoning_effort=args.llm_reasoning or None)
         llm_name = "echo" if args.echo else args.llm_model
-    log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr)
+    log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr,
+              max_wait_frames=args.max_wait_frames)
     log.write("prompts", config=str(args.config), haru=prompts.haru, external=prompts.external)
     view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
