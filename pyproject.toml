@@ -7,6 +7,7 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     # Pinned: the layer reaches into non-public internals of haru_mlx.
     "haru-speech-mlx @ git+https://github.com/higurashi-ai/Haru@7fe6b7665f8bf035998f401f8cb779fbe53f2751#subdirectory=haru_mlx",
+    "httpx>=0.29.0",
     "numpy>=1.26",
     "pyobjc-framework-avfoundation>=13.1",
     "pyobjc-framework-speech>=13.1",

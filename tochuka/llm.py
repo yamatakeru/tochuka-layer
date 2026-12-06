@@ -1,13 +1,17 @@
-"""The external model: an OpenAI-compatible chat API, streamed (OpenCode Go, LM Studio, ...)."""
+"""The external model: an OpenAI-compatible chat API, streamed (OpenCode Go, LM Studio, ...).
+
+Runs on the shared event loop (:mod:`tochuka.aio`); cancelling the task that
+reads ``stream`` stops the request at once, mid-response included.
+"""
 
 from __future__ import annotations
 
 import json
 import os
-import threading
-import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
+
+import httpx
 
 DEFAULT_BASE_URL = "https://opencode.ai/zen/go/v1"
 KEY_ENV = "OPENCODE_API_KEY"
@@ -35,9 +39,10 @@ class ChatModel:
         self.reasoning_effort = reasoning_effort  # reasoning tokens count toward max_tokens
         self.key = os.environ.get(KEY_ENV, "")
         self.session_id = uuid.uuid4().hex  # OpenCode routes and caches one conversation by this
+        self._client: httpx.AsyncClient | None = None  # made on the loop; keeps the connection between turns
 
-    def stream(self, messages: list[dict], cancel: threading.Event) -> Iterator[str]:
-        """Yield text deltas of the reply; stops early when ``cancel`` is set."""
+    async def stream(self, messages: list[dict]) -> AsyncIterator[str]:
+        """Yield text deltas of the reply."""
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": self.system}, *messages],
@@ -49,14 +54,15 @@ class ChatModel:
         headers = {"Content-Type": "application/json", "User-Agent": "tochuka-layer/0.1", "x-opencode-session": self.session_id}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
-        request = urllib.request.Request(  # scheme checked in __init__
-            f"{self.base_url}/chat/completions", data=json.dumps(body).encode("utf-8"), headers=headers,
-        )
-        with urllib.request.urlopen(request, timeout=60) as response:
-            for raw in response:
-                if cancel.is_set():
-                    return
-                line = raw.decode("utf-8", "replace").strip()
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=60)
+        async with self._client.stream("POST", f"{self.base_url}/chat/completions", json=body,
+                                       headers=headers) as response:
+            if response.is_error:
+                await response.aread()
+                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
+            async for line in response.aiter_lines():
+                line = line.strip()
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -70,10 +76,18 @@ class ChatModel:
                 if delta:
                     yield delta
 
+    async def close(self) -> None:
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.aclose()
+
 
 class EchoModel:
     """Stand-in without an API: repeats the user's words, to check the wiring."""
 
-    def stream(self, messages: list[dict], cancel: threading.Event) -> Iterator[str]:
+    async def stream(self, messages: list[dict]) -> AsyncIterator[str]:
         said = messages[-1]["content"] if messages else ""
         yield f"なるほど、{said}、ってことだね。"
+
+    async def close(self) -> None:
+        pass

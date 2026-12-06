@@ -24,6 +24,7 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tochuka import soniox
+from tochuka.aio import EventLoop
 
 SAMPLE_RATE = 24_000
 BLOCK = 800  # as the live client's microphone callback
@@ -69,13 +70,15 @@ def main() -> None:
         write("asr_error", message=message)
         print(message, file=sys.stderr, flush=True)
 
+    aio = EventLoop()
     if args.asr == "soniox":
-        speech = soniox.SonioxSpeech(on_partial, on_utterance, SAMPLE_RATE, key, on_error=on_error)
+        speech = soniox.SonioxSpeech(aio, on_partial, on_utterance, SAMPLE_RATE, key, on_error=on_error)
     else:
         from tochuka.asr import MacSpeech
 
         speech = MacSpeech(on_partial, on_utterance, sample_rate=SAMPLE_RATE)
     write("replay", wav=str(args.wav), asr=args.asr, seconds=round(len(user) / rate, 1))
+    aio.start()
     speech.start()
     try:
         for i in range(0, len(user), BLOCK):
@@ -85,6 +88,7 @@ def main() -> None:
         speech.stop()  # Soniox: returns after its last callback
         if args.asr == "mac":
             time.sleep(0.5)  # let the last callbacks land
+        aio.stop()
         log.close()
     print(f"-> {out}", file=sys.stderr)
 
