@@ -13,4 +13,8 @@ runs/
 audio/*
 !audio/README.md
 
+# Config: default config is committed, but user-specific configs are not
+config/*
+!config/default.toml
+
 .env
