@@ -34,6 +34,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Play a recorded conversation to speech recognition in real time.")
     parser.add_argument("wav", type=Path)
     parser.add_argument("--asr", choices=("soniox", "mac"), default="soniox")
+    parser.add_argument("--soniox-url", default=soniox.DEFAULT_URL,
+                        help="Soniox's region, matching the key's project (US: wss://stt-rt.soniox.com/transcribe-websocket)")
     parser.add_argument("--seconds", type=float, help="play at most this much")
     parser.add_argument("--tail", type=float, default=3.0, help="seconds of silence after the recording; keep it above the endpoint delay (1.5 s), or the last utterance may be lost")
     args = parser.parse_args()
@@ -72,7 +74,8 @@ def main() -> None:
 
     aio = EventLoop()
     if args.asr == "soniox":
-        speech = soniox.SonioxSpeech(aio, on_partial, on_utterance, SAMPLE_RATE, key, on_error=on_error)
+        speech = soniox.SonioxSpeech(aio, on_partial, on_utterance, SAMPLE_RATE, key, url=args.soniox_url,
+                                     on_error=on_error)
     else:
         from tochuka.asr import MacSpeech
 

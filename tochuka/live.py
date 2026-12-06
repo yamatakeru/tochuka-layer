@@ -307,7 +307,7 @@ def main() -> None:
     parser.add_argument("--asr", choices=("soniox", "mac"), default="soniox",
                         help="speech recognition: Soniox (needs SONIOX_API_KEY) or macOS's own, on this Mac")
     parser.add_argument("--soniox-url", default=soniox.DEFAULT_URL,
-                        help="Soniox's region (Japan: wss://stt-rt.jp.soniox.com/transcribe-websocket)")
+                        help="Soniox's region, matching the key's project (US: wss://stt-rt.soniox.com/transcribe-websocket)")
     defaults = soniox.Endpoint()
     parser.add_argument("--endpoint-delay", type=int, default=defaults.max_delay_ms,
                         help="Soniox: most ms after your speech ends before your utterance ends (500-3000)")
