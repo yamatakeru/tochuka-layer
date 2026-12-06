@@ -63,6 +63,10 @@ class SonioxError(Exception):
     pass
 
 
+class KeyRejected(Exception):
+    """The server refused the key (401): every new stream would be refused too."""
+
+
 LOST = (OSError, WebSocketException, SonioxError)  # a stream ended by these is replaced
 
 
@@ -206,6 +210,8 @@ class SonioxSpeech:
     async def _run(self) -> None:
         """Keep a stream open until cancelled by ``stop``; a dropped one is replaced after a short wait.
 
+        A refused key ends recognition for good: retrying would only repeat the refusal.
+
         Cancelling skips the flush: at the end of the conversation the words go nowhere.
         """
         task = self._task
@@ -213,12 +219,19 @@ class SonioxSpeech:
         wait, first = 1.0, True
         while True:
             started = time.monotonic()
+            rejected = None
             try:
                 await self._stream(drop_queued=not first)
+            except* KeyRejected as group:  # ``return`` is not allowed in ``except*``
+                rejected = group.exceptions[0]
             except* LOST as lost:
                 self.on_error(f"音声認識（Soniox）の接続が切れました：{lost.exceptions[0]}")
             if task.cancelling():  # a stream failing as ``stop`` cancels: the TaskGroup drops the cancel
                 raise asyncio.CancelledError
+            if rejected is not None:
+                self.on_error(f"音声認識（Soniox）がキーを受け付けないので止めます：{rejected}"
+                              "（キーのプロジェクトのリージョンと --soniox-url が合っているか確かめてください）")
+                return
             first = False
             self.transcript.flush(self._sent_ms)
             if time.monotonic() - started > 30:  # it had been working: retry soon
@@ -254,9 +267,9 @@ class SonioxSpeech:
                 response = json.loads(message)
             except ValueError as error:
                 raise SonioxError(f"not JSON: {message[:80]!r}") from error
-            if response.get("error_code"):
-                raise SonioxError(f"{response.get('error_code')} {response.get('error_type')}: "
-                                  f"{response.get('error_message')}")
+            if code := response.get("error_code"):
+                error = KeyRejected if code == 401 else SonioxError
+                raise error(f"{code} {response.get('error_type')}: {response.get('error_message')}")
             self.transcript.response(response.get("tokens", []), self._sent_ms)
             if response.get("finished"):
                 return
