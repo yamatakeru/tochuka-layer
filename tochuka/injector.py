@@ -64,12 +64,21 @@ class Injector:
         with self._lock:
             self._pending.extend(c for c in chunks if c)
 
-    def clear(self) -> None:
-        """Drop everything not yet spoken (the user interrupted)."""
+    def clear(self, finish_chunk: bool = False) -> str:
+        """Drop the words not yet spoken, and return them.
+
+        ``finish_chunk``: the chunk being forced is spoken to its end (the user's utterance ended: the
+        reply is out of date, but cutting a word off may break the voice); otherwise it is cut off too
+        (the user interrupted).
+        """
         with self._lock:
+            dropped = [token for chunk in self._pending for token in chunk]
+            if not finish_chunk:
+                dropped = self._current + dropped
+                self._current = []
             self._pending.clear()
-            self._current = []
             self._waited = 0  # or the next reply would start before Haru has had its frames
+        return self.tokenizer.decode(dropped, skip_special_tokens=False) if dropped else ""
 
     @property
     def busy(self) -> bool:

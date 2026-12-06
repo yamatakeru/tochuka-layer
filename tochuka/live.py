@@ -189,7 +189,7 @@ class Conversation:
         self.log.write("asr_partial", text=text)
         self.view.partial(text)
         if self.injector.busy and len(text) >= self.interrupt_chars:
-            self._stop_reply()
+            self._stop_reply(finish_chunk=False)
             with self._lock:
                 self.haru_said = self.haru_said.rstrip() + "…（遮られた）"
             self.log.write("interrupt", text=text)
@@ -200,7 +200,9 @@ class Conversation:
         self.injector.user_talking = False
         self.view.utterance(text)
         self.log.write("asr_utterance", text=text, **timing)
-        self._cancel_reply()
+        # what the user just said may change the answer: the rest of the last reply is out of date (#24)
+        if dropped := self._stop_reply(finish_chunk=True):
+            self.log.write("drop", text=dropped)
         with self._lock:
             said = self.haru_said.strip()
             if said:
@@ -219,20 +221,21 @@ class Conversation:
     async def close(self) -> None:
         """The conversation ends: stop the running reply, and let go of the external model's connection."""
         self._closed = True
-        self._cancel_reply()
+        self._stop_reply(finish_chunk=False)
         if self._reply_task is not None:
             await asyncio.wait([self._reply_task])
         if self.model is not None:
             await self.model.close()
 
-    def _cancel_reply(self) -> None:
+    def _stop_reply(self, finish_chunk: bool) -> str:
+        """Cancel the running reply and drop its words not yet spoken, in one step so that none are
+        left behind to be spoken after a newer reply has started; returns the dropped words.
+
+        ``finish_chunk``: let the chunk being spoken end (see :meth:`Injector.clear`).
+        """
         if self._reply_task is not None:
             self._reply_task.cancel()
-
-    def _stop_reply(self) -> None:
-        """Cancel the running reply and drop its words not yet spoken."""
-        self._cancel_reply()
-        self.injector.clear()
+        return self.injector.clear(finish_chunk)
 
     async def _reply(self, messages: list[dict]) -> None:
         owner = asyncio.current_task()  # the view ignores a replaced reply by this
