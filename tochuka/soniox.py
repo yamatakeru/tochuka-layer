@@ -6,11 +6,11 @@ while the user talks (final and not-yet-final words), and ``on_utterance`` gets
 it when Soniox's endpoint detection decides the user has finished (the
 ``<end>`` token).
 
-The connection runs on an asyncio event loop in its own thread (external APIs
-stay off the model's thread): per stream, one task reads the responses and one
-sends the audio, and either ending ends both. If the connection drops, the
-words heard so far end the utterance, the audio meanwhile is dropped, and a new
-stream starts. Callbacks come from the loop's thread.
+The connection runs on the shared event loop (:mod:`tochuka.aio`): per stream,
+one task reads the responses and one sends the audio, and either ending ends
+both. If the connection drops, the words heard so far end the utterance, the
+audio meanwhile is dropped, and a new stream starts. Callbacks come from the
+loop's thread.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import asyncio
 import contextlib
 import json
 import sys
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +27,8 @@ import numpy as np
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
+
+from .aio import EventLoop
 
 DEFAULT_URL = "wss://stt-rt.soniox.com/transcribe-websocket"  # US; Japan: wss://stt-rt.jp.soniox.com/...
 KEY_ENV = "SONIOX_API_KEY"
@@ -121,6 +122,7 @@ class Transcript:
 class SonioxSpeech:
     def __init__(
         self,
+        aio: EventLoop,
         on_partial: Callable[[str], None],
         on_utterance: Callable[..., None],
         sample_rate: int,
@@ -139,16 +141,14 @@ class SonioxSpeech:
         self.sample_rate, self.key, self.url = sample_rate, key, url
         self.endpoint = endpoint or Endpoint()
         self.on_error = on_error or (lambda message: print(message, file=sys.stderr))
-        self._loop = asyncio.new_event_loop()
+        self.aio = aio
         self._audio: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=QUEUE_BLOCKS)
         self._listening = False
         self._task: asyncio.Task | None = None
-        self._thread = threading.Thread(target=self._serve, daemon=True)
         self._sent_samples = 0  # in the current stream
 
     def start(self) -> None:
-        self._task = self._loop.create_task(self._run())
-        self._thread.start()
+        self.aio.call(self._begin)
         self._listening = True
 
     def feed(self, block: np.ndarray) -> None:
@@ -157,29 +157,29 @@ class SonioxSpeech:
         Audio before ``start``, after ``stop``, or beyond ~3 s waiting to be sent is dropped.
         """
         if self._listening:
-            with contextlib.suppress(RuntimeError):  # the loop closed just after stop
-                self._loop.call_soon_threadsafe(self._enqueue, block)
+            self.aio.call(self._enqueue, block)
 
     def stop(self) -> None:
         """End the stream; returns once no more callbacks will come (within about CLOSE_SECONDS)."""
         self._listening = False
-        if self._task is not None and self._thread.is_alive():
-            with contextlib.suppress(RuntimeError):  # the loop had already ended
-                self._loop.call_soon_threadsafe(self._task.cancel)
-            self._thread.join()  # bounded: closing a stream takes at most CLOSE_SECONDS
+        with contextlib.suppress(TimeoutError):  # the loop's own stop cancels it anyway
+            self.aio.wait(self._end(), CLOSE_SECONDS + 1.0)
 
     # ------------------------------------------------------------ internals
 
-    def _serve(self) -> None:
-        assert self._task is not None
-        try:
-            self._loop.run_until_complete(self._task)
-        except asyncio.CancelledError:
-            pass
-        except Exception as error:  # noqa: BLE001 -- a bug: say so, rather than go deaf without a word
+    def _begin(self) -> None:
+        self._task = asyncio.get_running_loop().create_task(self._run())
+        self._task.add_done_callback(self._report)
+
+    async def _end(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.wait([self._task])
+
+    def _report(self, task: asyncio.Task) -> None:
+        """A bug ended recognition: say so, rather than go deaf without a word."""
+        if not task.cancelled() and (error := task.exception()) is not None:
             self.on_error(f"音声認識（Soniox）が止まりました：{error!r}")
-        finally:
-            self._loop.close()
 
     def _enqueue(self, block: np.ndarray) -> None:
         with contextlib.suppress(asyncio.QueueFull):

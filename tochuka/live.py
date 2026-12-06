@@ -18,8 +18,10 @@ Speech recognition is Soniox (:mod:`tochuka.soniox`, ``SONIOX_API_KEY`` in
 
 Threads: PortAudio's callback only moves audio in and out of buffers; the main
 thread owns the model (MLX) and steps Haru as each 133 ms of microphone audio
-arrives; speech recognition and the external model run on their own threads
-and talk to the model thread only through the :class:`Injector`. Speech
+arrives; the external APIs (Soniox, the external model) and the conversation's
+side of speech recognition run on one asyncio event loop in its own thread
+(:mod:`tochuka.aio`; macOS's recognition has its own thread and hands over to
+the loop), and talk to the model thread only through the :class:`Injector`. Speech
 recognition gets the same microphone blocks from the callback, so it hears what
 Haru hears and does not wait when Haru falls behind.
 """
@@ -27,6 +29,9 @@ Haru hears and does not wait when Haru falls behind.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import functools
 import json
 import os
 import queue
@@ -48,6 +53,7 @@ from haru_mlx.audio import load_audio, prepare_reference, trim_silence
 from haru_mlx.prompt import card_templates, render_card
 
 from . import soniox
+from .aio import STOP_SECONDS, EventLoop
 from .asr import MacSpeech
 from .injector import Injector, split_phrases
 from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
@@ -70,7 +76,7 @@ class Log:
     def write(self, kind: str, **fields) -> None:
         record = {"t": round(time.monotonic() - self.started, 3), "kind": kind, **fields}
         with self._lock:
-            if not self._file.closed:  # a reply thread may still finish after the end
+            if not self._file.closed:  # a reply that did not end within the loop's stop may still write
                 self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def close(self) -> None:
@@ -154,15 +160,21 @@ class Player:
 
 
 class Conversation:
-    """What was said, and the external model's turns; called from the ASR and model threads."""
+    """What was said, and the external model's turns.
+
+    Speech recognition's callbacks and the replies run on the event loop's thread
+    (:mod:`tochuka.aio`), so a reply is stopped by cancelling its task and never
+    runs on past that; only ``haru_text`` comes from the model thread.
+    """
 
     def __init__(self, model, injector: Injector, log: Log, view: View, interrupt_chars: int):
         self.model, self.injector, self.log, self.view = model, injector, log, view
         self.interrupt_chars = interrupt_chars
         self.history: list[dict] = []
         self.haru_said = ""  # Haru's words since the user's last utterance
-        self._lock = threading.Lock()
-        self._cancel = threading.Event()
+        self._lock = threading.Lock()  # haru_said, shared with the model thread
+        self._reply_task: asyncio.Task | None = None
+        self._closed = False
 
     # ------------------------------------------------ from the model thread
 
@@ -171,7 +183,7 @@ class Conversation:
             self.haru_said += text
         self.view.haru_text(text, forced)
 
-    # ------------------------------------------------ from speech recognition
+    # ------------------------------------------------ from speech recognition, on the event loop
 
     def user_partial(self, text: str) -> None:
         """The utterance so far; "" when the recognizer withdrew the words it had shown."""
@@ -190,7 +202,7 @@ class Conversation:
         self.injector.user_talking = False
         self.view.utterance(text)
         self.log.write("asr_utterance", text=text, **timing)
-        self._cancel.set()
+        self._cancel_reply()
         with self._lock:
             said = self.haru_said.strip()
             if said:
@@ -198,57 +210,67 @@ class Conversation:
             self.history.append({"role": "user", "content": text})
             self.haru_said = ""
             messages = list(self.history[-40:])
-        if self.model is None:  # Haru alone
+        if self.model is None or self._closed:  # Haru alone, or a late utterance (macOS) after the end
             return
-        self._cancel = cancel = threading.Event()
-        threading.Thread(target=self._reply, args=(messages, cancel), daemon=True).start()
+        self._reply_task = asyncio.get_running_loop().create_task(self._reply(messages))
 
     def asr_error(self, message: str) -> None:
         self.log.write("asr_error", message=message)
         self.view.say(f"{DIM}[{message}]{RESET}")
 
-    def close(self) -> None:
-        """The conversation ends: stop the external model's running reply."""
-        self._stop_reply()
+    async def close(self) -> None:
+        """The conversation ends: stop the running reply, and let go of the external model's connection."""
+        self._closed = True
+        self._cancel_reply()
+        if self._reply_task is not None:
+            await asyncio.wait([self._reply_task])
+        if self.model is not None:
+            await self.model.close()
+
+    def _cancel_reply(self) -> None:
+        if self._reply_task is not None:
+            self._reply_task.cancel()
 
     def _stop_reply(self) -> None:
         """Cancel the running reply and drop its words not yet spoken."""
-        self._cancel.set()
+        self._cancel_reply()
         self.injector.clear()
 
-    def _reply(self, messages: list[dict], cancel: threading.Event) -> None:
+    async def _reply(self, messages: list[dict]) -> None:
+        owner = asyncio.current_task()  # the view ignores a replaced reply by this
         started = time.monotonic()
         self.log.write("llm_start")
-        self.view.llm("waiting", cancel)
-        buffer, reply, first = "", "", True
+        self.view.llm("waiting", owner)
+        buffer, reply, first, cancelled = "", "", True, False
 
         def inject(phrase: str) -> None:
             self.injector.push_text(phrase)
             self.log.write("inject", text=phrase)
 
         try:
-            for delta in self.model.stream(messages, cancel):
+            async for delta in self.model.stream(messages):
                 if first:
                     self.log.write("llm_first", seconds=round(time.monotonic() - started, 2))
-                    if not cancel.is_set():
-                        self.view.llm("streaming", cancel)
+                    self.view.llm("streaming", owner)
                     first = False
                 buffer += delta
                 reply += delta
-                self.view.reply(delta, cancel)
+                self.view.reply(delta, owner)
                 phrases, buffer = split_phrases(buffer)
                 for phrase in phrases:
-                    if cancel.is_set():
-                        return
                     inject(phrase)
-            if buffer.strip() and not cancel.is_set():
+            if buffer.strip():
                 inject(buffer.strip())
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception as error:  # noqa: BLE001 -- a failed turn must not end the conversation
-            self.log.write("llm_error", message=str(error))
-            self.view.say(f"{DIM}[外部モデルのエラー：{error}]{RESET}")
+            message = f"{type(error).__name__}: {error}"  # httpx's timeouts have no message of their own
+            self.log.write("llm_error", message=message)
+            self.view.say(f"{DIM}[外部モデルのエラー：{message}]{RESET}")
         finally:
-            self.view.llm("", cancel)
-            self.log.write("llm_done", text=reply, cancelled=cancel.is_set(),
+            self.view.llm("", owner)
+            self.log.write("llm_done", text=reply, cancelled=cancelled,
                            seconds=round(time.monotonic() - started, 2))
 
 
@@ -350,6 +372,7 @@ def main() -> None:
     log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr)
     view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
+    aio = EventLoop()
     kinds = {session.pad_id: "pad", session.eop_id: "eop"}
 
     # The first frames compile kernels and are slow; run them before the audio starts.
@@ -380,17 +403,19 @@ def main() -> None:
 
     if args.asr == "soniox":
         log.write("asr", url=args.soniox_url, model=soniox.MODEL, endpoint=vars(endpoint))
-        speech = soniox.SonioxSpeech(conversation.user_partial, conversation.user_utterance, SAMPLE_RATE,
+        speech = soniox.SonioxSpeech(aio, conversation.user_partial, conversation.user_utterance, SAMPLE_RATE,
                                      soniox_key, url=args.soniox_url, endpoint=endpoint,
                                      on_error=conversation.asr_error)
-    else:
-        speech = MacSpeech(conversation.user_partial, conversation.user_utterance, sample_rate=SAMPLE_RATE,
-                           silence_seconds=args.silence)
+    else:  # its callbacks come from its own thread: hand them to the loop
+        speech = MacSpeech(functools.partial(aio.call, conversation.user_partial),
+                           functools.partial(aio.call, conversation.user_utterance),
+                           sample_rate=SAMPLE_RATE, silence_seconds=args.silence)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())  # end at a frame boundary, not inside PortAudio
     stream = sd.Stream(samplerate=SAMPLE_RATE, blocksize=BLOCK, channels=1, dtype="float32", callback=callback,
                        device=(mic_device["index"], speaker_device["index"]))
     try:
+        aio.start()
         with stream:
             speech.start()
             print(f"話しかけてください（Ctrl-C で終了）。外部モデル：{llm_name}\n", flush=True)
@@ -431,7 +456,9 @@ def main() -> None:
                     user_rms = 0.0
     finally:
         speech.stop()
-        conversation.close()
+        with contextlib.suppress(Exception):  # whatever happens, save the recording
+            aio.wait(conversation.close(), STOP_SECONDS)
+        aio.stop()
         view.stop()
         log.write("end", dropped_mic_blocks=dropped, startup_mic_blocks=startup_dropped,
                   dropped_haru_seconds=round(player.dropped_samples / SAMPLE_RATE, 2))
