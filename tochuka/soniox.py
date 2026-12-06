@@ -30,7 +30,7 @@ from websockets.protocol import State
 
 from .aio import EventLoop
 
-DEFAULT_URL = "wss://stt-rt.soniox.com/transcribe-websocket"  # US; Japan: wss://stt-rt.jp.soniox.com/...
+DEFAULT_URL = "wss://stt-rt.jp.soniox.com/transcribe-websocket"  # Japan; needs a Japan project's key (US: stt-rt.soniox.com)
 KEY_ENV = "SONIOX_API_KEY"
 MODEL = "stt-rt-v6"
 CONTEXT = {  # what the conversation is, and names to spell our way (docs: stt/concepts/context)
