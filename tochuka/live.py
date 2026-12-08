@@ -4,11 +4,15 @@
 
 ``--haru-only`` runs Haru alone, without the layer, as a baseline to compare with.
 
-Use wired earphones: Haru's voice must not reach the microphone. The terminal
+Speakers work as well as earphones: Haru's voice coming back into the
+microphone is cancelled before Haru and speech recognition hear it
+(:mod:`tochuka.echo`; ``--no-echo-cancel`` turns it off). The terminal
 shows the conversation, with a live view of the last seconds below it
 (:mod:`tochuka.view`). Ctrl-C ends the conversation and writes
-``runs/live-<time>/`` (``events.jsonl``, ``conversation.wav`` with you left and
-Haru right).
+``runs/live-<time>/``: ``events.jsonl``, ``conversation.wav`` (left: what Haru
+heard of you, right: Haru as generated), and ``microphone.wav`` (left: the
+microphone before cancelling, right: what was played, lined up as the callback
+saw them; ``scripts/echo_cancel_offline.py`` reads it).
 
 ``--list-devices`` lists the microphones and speakers; ``--input-device`` and
 ``--output-device`` pick one by number or part of its name.
@@ -22,8 +26,8 @@ arrives; the external APIs (Soniox, the external model) and the conversation's
 side of speech recognition run on one asyncio event loop in its own thread
 (:mod:`tochuka.aio`; macOS's recognition has its own thread and hands over to
 the loop), and talk to the model thread only through the :class:`Injector`. Speech
-recognition gets the same microphone blocks from the callback, so it hears what
-Haru hears and does not wait when Haru falls behind.
+recognition gets the same microphone blocks from the callback, after the echo is
+cancelled, so it hears what Haru hears and does not wait when Haru falls behind.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ from haru_mlx.audio import load_audio, prepare_reference, trim_silence
 from . import config, soniox
 from .aio import STOP_SECONDS, EventLoop
 from .asr import MacSpeech
+from .echo import EchoCanceller
 from .injector import MAX_WAIT_FRAMES, Injector, split_phrases
 from .llm import DEFAULT_BASE_URL, ChatModel, EchoModel
 from .view import DIM, RESET, View
@@ -326,6 +331,8 @@ def main() -> None:
     parser.add_argument("--list-devices", action="store_true", help="list the microphones and speakers, then exit")
     parser.add_argument("--input-device", type=device_arg, help="microphone: number or part of the name")
     parser.add_argument("--output-device", type=device_arg, help="speaker: number or part of the name")
+    parser.add_argument("--no-echo-cancel", action="store_true",
+                        help="pass the microphone on as it is, Haru's voice from the speakers included")
     args = parser.parse_args()
 
     if args.list_devices:
@@ -370,7 +377,7 @@ def main() -> None:
                                                       reasoning_effort=args.llm_reasoning or None)
         llm_name = "echo" if args.echo else args.llm_model
     log.write("mode", haru_only=args.haru_only, echo=args.echo, llm=llm_name, asr=args.asr,
-              max_wait_frames=args.max_wait_frames)
+              max_wait_frames=args.max_wait_frames, echo_cancel=not args.no_echo_cancel)
     log.write("prompts", config=str(args.config), haru=prompts.haru, external=prompts.external)
     view = View(injector, external=llm is not None)
     conversation = Conversation(llm, injector, log, view, args.interrupt_chars)
@@ -388,20 +395,26 @@ def main() -> None:
     startup_dropped = 0  # microphone audio thrown away before the conversation started
     player = Player(frame_samples=frame_samples)
     recorded_user, recorded_haru = [], [np.zeros(2 * frame_samples, dtype=np.float32)]  # the player's cushion
+    recorded_mic, recorded_played = [], []  # from the callback, before cancelling
     user_rms = 0.0  # loudest microphone block since the last frame, for the view
+    canceller = None if args.no_echo_cancel else EchoCanceller(SAMPLE_RATE)
 
     def callback(indata, outdata, frames, when, status) -> None:
         nonlocal dropped
+        played = player.read(frames)
+        outdata[:, 0] = played
+        raw = indata[:, 0].copy()
+        recorded_mic.append(raw)
+        recorded_played.append(played)
+        block = canceller.process(raw, played) if canceller else raw
         if mic.full():
             try:
                 mic.get_nowait()
                 dropped += 1
             except queue.Empty:
                 pass
-        block = indata[:, 0].copy()
         mic.put_nowait(block)
         speech.feed(block)
-        outdata[:, 0] = player.read(frames)
 
     if args.asr == "soniox":
         log.write("asr", url=args.soniox_url, model=soniox.MODEL, endpoint=vars(endpoint))
@@ -470,6 +483,9 @@ def main() -> None:
     haru = np.concatenate(recorded_haru)
     n = min(len(user), len(haru))
     sf.write(out / "conversation.wav", np.stack([user[:n], haru[:n]], axis=1), SAMPLE_RATE, subtype="PCM_16")
+    if recorded_mic:
+        sf.write(out / "microphone.wav", np.stack([np.concatenate(recorded_mic), np.concatenate(recorded_played)], axis=1),
+                 SAMPLE_RATE, subtype="PCM_16")
     print(f"\n-> {out}", file=sys.stderr)
 
 
