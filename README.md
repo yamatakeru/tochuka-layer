@@ -4,7 +4,7 @@
 
 ## 起動
 
-Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイク、有線イヤホンを使用する。初回起動時に宿主となる Haru-4B のモデルをダウンロードする（約 10 GB）。マイクへのアクセス許可が必要（`--asr mac` では音声認識も）。
+Apple Silicon Mac、[uv](https://docs.astral.sh/uv/)、マイクとスピーカーを使用する。スピーカーから出た Haru の声はマイクの音声から取り除く（エコーキャンセル。`--no-echo-cancel` で切れる）。遅れが一番小さいのは有線イヤホン。初回起動時に宿主となる Haru-4B のモデルをダウンロードする（約 10 GB）。マイクへのアクセス許可が必要（`--asr mac` では音声認識も）。
 
 リポジトリ直下の `.env` に OpenCode Go と Soniox の API キーを設定する。
 
@@ -23,7 +23,7 @@ uv run --env-file .env python -m tochuka.live
 
 Haru の声は参照音声で変えられる（`--reference audio/reference/voice.wav`）。一人の話者で、合計 3 秒〜3 分。複数のファイルを渡すと、それぞれ前後の無音を削ってつなぐ。3 分を超えた分は前から削られる。使う権利のある音声だけを使う。
 
-Ctrl-C で終了すると、録音とイベントログを `runs/live-<時刻>/` に保存する。
+Ctrl-C で終了すると、録音（`conversation.wav`・エコーキャンセル前のマイクの `microphone.wav`）とイベントログを `runs/live-<時刻>/` に保存する。
 
 [設計と検証結果](docs/overview.md) · [用語集](GLOSSARY.md)  
 Haru-4B と MLX 実装の開発元：[higurashi](https://github.com/higurashi-ai/Haru)（Apache License 2.0）

@@ -14,6 +14,7 @@
 - 段階 1 の記録（オフライン）：`uv run python scripts/free_speech.py --user audio/user/<録音> --reference audio/reference/<参照音声>`（省略すると合成音声・参照音声なし）
 - 対話版：`uv run --env-file .env python -m tochuka.live`（`.env` に `OPENCODE_API_KEY` と `SONIOX_API_KEY`。`--echo` で外部モデルなし、`--asr mac` で macOS の音声認識。機器は `--list-devices` で一覧、`--input-device`・`--output-device` で指定。プロンプトは `config/default.toml`、別のファイルは `--config`）
 - 音声認識だけを録音で試す：`uv run --env-file .env python scripts/asr_replay.py runs/live-<時刻>/conversation.wav`
+- エコーキャンセルを試す：`uv run python scripts/echo_probe.py runs/live-<時刻>/conversation.wav`（Haru の声をスピーカーから流して録る）→ `uv run python scripts/echo_cancel_offline.py runs/echo-probe-<時刻>/probe.wav`（対話版の `microphone.wav` も可）→ できた `cleaned.wav` を `asr_replay.py` に流す
 - 初回はモデル（約 10GB）を Hugging Face から取得するため 20 分以上かかる。
 
 ## このリポジトリ固有の決まり
