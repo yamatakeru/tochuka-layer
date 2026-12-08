@@ -67,21 +67,25 @@ def main() -> None:
     mic, played = audio[:, 0], audio[:, 1]
     meta_path = args.recording.with_name("meta.json")
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    talk_after = meta.get("talk_after", len(mic) / rate)  # a live run has no talking-over part to tell apart
+    talk_after = meta.get("talk_after")  # None for a live run: Haru and you are not apart
 
     cleaned = cancel(mic, played)
     out = args.out or args.recording.with_name("cleaned.wav")
     sf.write(out, np.stack([cleaned, played], axis=1), SAMPLE_RATE, subtype="PCM_16")
 
-    alone = slice(0, int(talk_after * rate))
-    lag_ms, corr = echo_lag(mic[alone], played[alone])
-    after_lag_ms, after_corr = echo_lag(cleaned[alone], played[alone])
+    # the lag from Haru alone when there is enough of it, else from everything (your voice only weakens the match)
+    measured = slice(0, int(talk_after * rate)) if talk_after is not None and talk_after >= SETTLE_SECONDS else slice(None)
+    lag_ms, corr = echo_lag(mic[measured], played[measured])
+    after_lag_ms, after_corr = echo_lag(cleaned[measured], played[measured])
     print(f"echo lag {lag_ms:.0f} ms (corr {corr:.2f}); after cancelling: corr {after_corr:.2f} at {after_lag_ms:.0f} ms")
     shift = round(lag_ms * rate / 1000)
     e_mic, e_clean, e_played = energies(mic), energies(cleaned), energies(np.roll(played, shift))
     times = np.arange(len(e_mic)) * WINDOW / rate
     loud = e_played > np.percentile(e_played, 50)
-    for name, part in (("Haru alone", (times >= SETTLE_SECONDS) & (times < talk_after)), ("talking over", times >= talk_after)):
+    settled = times >= SETTLE_SECONDS
+    parts = ([("Haru alone", settled & (times < talk_after)), ("talking over", settled & (times >= talk_after))]
+             if talk_after is not None else [("Haru and you, not apart", settled)])
+    for name, part in parts:
         sel = part & loud
         if sel.sum() >= 10:
             reduction = 10 * np.log10(e_mic[sel].sum() / (e_clean[sel].sum() + 1e-12))
